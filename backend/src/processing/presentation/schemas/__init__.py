@@ -7,6 +7,7 @@ from processing.presentation.schemas.requests import (
     ChunkDocumentRequest,
     DetectBehaviorPatternsRequest,
     GenerateEmbeddingsRequest,
+    MessageTurnRequest,
     ProcessDocumentRequest,
 )
 from processing.presentation.schemas.responses import (
@@ -36,6 +37,7 @@ __all__ = [
     "EmbeddingStrategyResponse",
     "GenerateEmbeddingsRequest",
     "GenerateEmbeddingsResponse",
+    "MessageTurnRequest",
     "ProcessDocumentRequest",
     "ProcessingJobResponse",
     "ProcessingResultResponse",

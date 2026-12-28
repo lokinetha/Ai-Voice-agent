@@ -24,6 +24,19 @@ class RoleType(StrEnum):
     READ_ONLY = "READ_ONLY"
 
 
+_LOWEST_TO_HIGHEST = (
+    RoleType.READ_ONLY,
+    RoleType.ANALYST,
+    RoleType.MEMBER,
+    RoleType.AGENT_DEVELOPER,
+    RoleType.WORKSPACE_MANAGER,
+    RoleType.ADMIN,
+    RoleType.ORG_ADMIN,
+    RoleType.OWNER,
+    RoleType.SUPER_ADMIN,
+)
+
+
 @dataclass(frozen=True)
 class UserRole(ValueObject):
     """UserRole Value Object encapsulating system authorization role."""
@@ -39,6 +52,15 @@ class UserRole(ValueObject):
                     raise ValueError(f"Invalid UserRole string: {self.value}") from err
             else:
                 raise ValueError(f"UserRole value must be a RoleType enum, got: {type(self.value)}")
+
+    def can_grant(self, role: UserRole) -> bool:
+        """Whether a holder of this role may give ``role`` to someone else.
+
+        SUPER_ADMIN spans organizations, so no one inside an organization can hand it out.
+        """
+        if role.value is RoleType.SUPER_ADMIN:
+            return False
+        return _LOWEST_TO_HIGHEST.index(role.value) <= _LOWEST_TO_HIGHEST.index(self.value)
 
     @classmethod
     def org_admin(cls) -> UserRole:

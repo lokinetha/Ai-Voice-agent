@@ -10,7 +10,9 @@ from prompt.domain.ports.playbook_port import (
     PlaybookQueryPort,
     PlaybookRuleData,
     PlaybookStageData,
+    PlaybookTransitionData,
 )
+from prompt.domain.ports.prompt_usage_port import PromptUsagePort
 
 __all__ = [
     "PlaybookDataDTO",
@@ -20,4 +22,6 @@ __all__ = [
     "PlaybookQueryPort",
     "PlaybookRuleData",
     "PlaybookStageData",
+    "PlaybookTransitionData",
+    "PromptUsagePort",
 ]

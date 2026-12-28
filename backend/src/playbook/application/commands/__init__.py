@@ -14,6 +14,15 @@ from playbook.application.commands.create_playbook_version import (
     CreatePlaybookVersionCommand,
     CreatePlaybookVersionHandler,
 )
+from playbook.application.commands.playbook_content import (
+    ExampleInput,
+    GoalInput,
+    ObjectionInput,
+    PlaybookContent,
+    RuleInput,
+    StageInput,
+    TransitionInput,
+)
 from playbook.application.commands.publish_playbook import (
     PublishPlaybookCommand,
     PublishPlaybookHandler,
@@ -30,8 +39,15 @@ __all__ = [
     "CreatePlaybookHandler",
     "CreatePlaybookVersionCommand",
     "CreatePlaybookVersionHandler",
+    "ExampleInput",
+    "GoalInput",
+    "ObjectionInput",
+    "PlaybookContent",
     "PublishPlaybookCommand",
     "PublishPlaybookHandler",
+    "RuleInput",
+    "StageInput",
+    "TransitionInput",
     "UpdatePlaybookCommand",
     "UpdatePlaybookHandler",
 ]

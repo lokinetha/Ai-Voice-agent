@@ -1,0 +1,354 @@
+/*
+ * The Talk screen fills the window: the sign on one side, the transcript on the other.
+ * The sign changes colour with whose turn it is, so it can be read from across a counter.
+ */
+
+body[data-view='talk'] #app {
+  height: 100dvh;
+}
+
+body[data-view='talk'] #main {
+  min-height: 0;
+}
+
+.view--talk {
+  display: flex;
+  flex-direction: column;
+  gap: 0.75rem;
+  height: 100%;
+  padding-block: 0.75rem;
+  overflow-y: auto;
+}
+
+.talk__call {
+  display: grid;
+  flex: none;
+  gap: 0.75rem;
+}
+
+.talk__trouble:empty {
+  display: none;
+}
+
+/* ── The sign ──────────────────────────────────────────── */
+
+.stage {
+  --stage: var(--surface);
+  --stage-ink: var(--ink);
+
+  position: relative;
+  display: grid;
+  gap: 0.875rem;
+  padding: 1.375rem;
+  background: var(--stage);
+  color: var(--stage-ink);
+  border-radius: 10px;
+  transition: background-color 180ms ease-out;
+}
+
+/* The thin line painted just inside the edge of an enamel shop sign. */
+.stage::before {
+  position: absolute;
+  inset: 7px;
+  content: '';
+  border: 1.5px solid currentColor;
+  border-radius: 5px;
+  opacity: 0.35;
+  pointer-events: none;
+}
+
+.stage[data-phase='listening'],
+.stage[data-phase='hearing'] {
+  --stage: var(--you);
+  --stage-ink: var(--you-ink);
+}
+
+.stage[data-phase='thinking'] {
+  --stage: var(--agent-tint);
+}
+
+.stage[data-phase='speaking'] {
+  --stage: var(--agent);
+  --stage-ink: var(--agent-ink);
+}
+
+.stage[data-phase='muted'] {
+  --stage: var(--off);
+  --stage-ink: #ffffff;
+}
+
+.stage[data-phase='lost'] {
+  --stage: var(--bad-tint);
+}
+
+.stage__setup {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 0.75rem;
+}
+
+.stage__state {
+  font: 600 clamp(1.75rem, 1.35rem + 1.8vw, 2.75rem) / 1.1 var(--sign);
+}
+
+.stage__hint {
+  min-height: 1.55em;
+  margin-top: 0.25rem;
+}
+
+.line {
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+}
+
+.line__canvas {
+  flex: 1;
+  min-width: 0;
+  width: 100%;
+  height: 3rem;
+}
+
+.line__end {
+  display: flex;
+  align-items: center;
+  gap: 0.375rem;
+  max-width: 34%;
+  font-weight: 600;
+}
+
+.line__end--agent {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.stage__controls {
+  display: flex;
+  gap: 0.625rem;
+}
+
+.stage .button {
+  min-height: 3.5rem;
+}
+
+.stage :focus-visible {
+  outline-color: var(--stage-ink);
+}
+
+.stage__main {
+  flex: 1;
+  background: var(--stage-ink);
+  color: var(--stage);
+  font-size: 1.125rem;
+  border-color: var(--stage-ink);
+}
+
+.stage[data-phase='idle'] .stage__main {
+  background: var(--you);
+  color: var(--you-ink);
+  border-color: var(--you);
+}
+
+.stage__side {
+  background: transparent;
+  color: inherit;
+  border-color: currentColor;
+}
+
+.stage__side--off {
+  visibility: hidden;
+}
+
+/* ── The transcript ────────────────────────────────────── */
+
+.chat {
+  position: relative;
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-height: 13rem;
+  background: var(--surface);
+  border: 1px solid var(--rule);
+  border-radius: 10px;
+}
+
+.log {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 0.875rem;
+  min-height: 0;
+  padding: 1rem;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+.log--page {
+  max-width: 48rem;
+  margin-top: 1.5rem;
+  padding: 0;
+  overflow: visible;
+}
+
+.log__placeholder {
+  position: absolute;
+  inset: 1rem 1rem auto;
+  color: var(--ink-soft);
+}
+
+.log:not(:empty) + .log__placeholder {
+  display: none;
+}
+
+.message {
+  display: grid;
+  gap: 0.125rem;
+  max-width: min(85%, 36rem);
+}
+
+.message--customer {
+  align-self: flex-start;
+}
+
+.message--agent {
+  align-self: flex-end;
+  justify-items: end;
+}
+
+.message__name,
+.message__note {
+  color: var(--ink-soft);
+  font-size: 0.8125rem;
+}
+
+.message__note:empty {
+  display: none;
+}
+
+.message__text {
+  padding: 0.5rem 0.875rem;
+  white-space: pre-wrap;
+  background: var(--you-tint);
+  border-radius: 2px 12px 12px;
+}
+
+.message--agent .message__text {
+  background: var(--agent-tint);
+  border-radius: 12px 2px 12px 12px;
+}
+
+.message[data-status='interrupted'] .message__text {
+  background: transparent;
+  box-shadow: inset 0 0 0 1.5px var(--rule-strong);
+}
+
+.composer {
+  display: flex;
+  gap: 0.5rem;
+  padding: 0.625rem;
+  border-top: 1px solid var(--rule);
+}
+
+.composer input {
+  flex: 1;
+  min-width: 0;
+}
+
+/* ── Phones: buttons beside the main one become icons ──── */
+
+@media (max-width: 63.99rem) {
+  .stage__side {
+    flex: none;
+    width: 3.5rem;
+    padding: 0;
+  }
+
+  .stage__side span {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+  }
+}
+
+@media (max-width: 47.99rem) {
+  .view--talk {
+    padding-inline: 0.75rem;
+  }
+
+  .stage {
+    gap: 0.625rem;
+    padding: 1.125rem;
+  }
+
+  .stage__state {
+    font-size: 1.625rem;
+  }
+
+  .stage__main {
+    white-space: nowrap;
+  }
+
+  .stage--open .stage__main {
+    padding-inline: 0.5rem;
+    font-size: 1rem;
+  }
+
+  .stage--open .stage__main .icon {
+    display: none;
+  }
+
+  .line__canvas {
+    height: 2.25rem;
+  }
+}
+
+/* ── Laptops: side by side ─────────────────────────────── */
+
+@media (min-width: 64rem) {
+  .view--talk {
+    flex-direction: row;
+    gap: 1.5rem;
+    padding-block: 1.5rem;
+  }
+
+  .talk__call {
+    flex: 0 0 27rem;
+    align-content: start;
+  }
+
+  .stage {
+    gap: 1.5rem;
+    padding: 2rem;
+  }
+
+  .stage__words {
+    min-height: 8rem;
+    align-content: end;
+  }
+
+  .line__canvas {
+    height: 5rem;
+  }
+
+  .stage__controls {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+  }
+
+  .stage__main {
+    grid-column: 1 / -1;
+  }
+
+  .stage__side {
+    padding-inline: 0.5rem;
+    font-size: 0.9375rem;
+  }
+
+  .chat {
+    min-width: 0;
+  }
+}

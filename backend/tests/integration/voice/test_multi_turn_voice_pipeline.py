@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import tempfile
 import unittest
 import wave
 
@@ -80,6 +81,12 @@ class TestMultiTurnVoicePipelineIntegration(unittest.TestCase):
         self.published_prompt_port = FakePublishedPromptReaderAdapter([self.published_prompt])
         self.knowledge_port = FakeKnowledgeRetrievalAdapter()
 
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.output_paths = [
+            os.path.join(directory.name, f"turn_{number}.wav") for number in (1, 2)
+        ]
+
     def test_multi_turn_english_real_wav_output(self) -> None:
         """Integration test: 2-turn English voice conversation producing real RIFF/WAVE files."""
         if not os.path.exists(ENGLISH_WAV_PATH):
@@ -122,7 +129,7 @@ class TestMultiTurnVoicePipelineIntegration(unittest.TestCase):
                     agent_id=self.agent_id,
                     conversation_id=conv_id,
                     audio_bytes=audio_bytes,
-                    output_audio_path="turn_1_en_response.wav",
+                    output_audio_path=self.output_paths[0],
                     language="en-IN",
                 ),
                 VoiceTurnInput(
@@ -130,7 +137,7 @@ class TestMultiTurnVoicePipelineIntegration(unittest.TestCase):
                     agent_id=self.agent_id,
                     conversation_id=conv_id,
                     audio_bytes=audio_bytes,
-                    output_audio_path="turn_2_en_response.wav",
+                    output_audio_path=self.output_paths[1],
                     language="en-IN",
                 ),
             ]
@@ -152,7 +159,7 @@ class TestMultiTurnVoicePipelineIntegration(unittest.TestCase):
             self.assertEqual(len(history), 4)
 
             # Verify real WAV headers for both turn outputs
-            for file_path in ["turn_1_en_response.wav", "turn_2_en_response.wav"]:
+            for file_path in self.output_paths:
                 self.assertTrue(os.path.exists(file_path))
                 with open(file_path, "rb") as f_chk:
                     hdr = f_chk.read(4)
@@ -209,7 +216,7 @@ class TestMultiTurnVoicePipelineIntegration(unittest.TestCase):
                     agent_id=self.agent_id,
                     conversation_id=conv_id,
                     audio_bytes=audio_bytes,
-                    output_audio_path="turn_1_te_response.wav",
+                    output_audio_path=self.output_paths[0],
                     language="te-IN",
                 ),
                 VoiceTurnInput(
@@ -217,7 +224,7 @@ class TestMultiTurnVoicePipelineIntegration(unittest.TestCase):
                     agent_id=self.agent_id,
                     conversation_id=conv_id,
                     audio_bytes=audio_bytes,
-                    output_audio_path="turn_2_te_response.wav",
+                    output_audio_path=self.output_paths[1],
                     language="te-IN",
                 ),
             ]
@@ -239,7 +246,7 @@ class TestMultiTurnVoicePipelineIntegration(unittest.TestCase):
             self.assertEqual(len(history), 4)
 
             # Verify real WAV headers for both turn outputs
-            for file_path in ["turn_1_te_response.wav", "turn_2_te_response.wav"]:
+            for file_path in self.output_paths:
                 self.assertTrue(os.path.exists(file_path))
                 with open(file_path, "rb") as f_chk:
                     hdr = f_chk.read(4)

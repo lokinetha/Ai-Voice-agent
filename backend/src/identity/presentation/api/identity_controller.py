@@ -7,8 +7,22 @@ and translates Result outputs into HTTP responses. Zero business logic.
 
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends, HTTPException, status
-from shared.kernel.result import Error
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from typing import Annotated
+
+from fastapi import APIRouter, Depends, FastAPI, Path, Request, status
+from organization.application.queries.get_organization import (
+    GetOrganizationHandler,
+    GetOrganizationQuery,
+)
+from shared.presentation.http import (
+    CurrentUser,
+    get_current_user,
+    inject,
+    require_admin,
+    to_http_exception,
+)
 
 from identity.application.commands.authenticate_user import (
     AuthenticateUserCommand,
@@ -22,33 +36,90 @@ from identity.application.commands.register_user import (
     RegisterUserCommand,
     RegisterUserHandler,
 )
+from identity.application.commands.signup import SignupCommand, SignupHandler
+from identity.application.queries.get_signup_status import (
+    GetSignupStatusHandler,
+    GetSignupStatusQuery,
+)
 from identity.application.queries.get_user import GetUserHandler, GetUserQuery
+from identity.domain.value_objects.signup_policy import SignupPolicy
+from identity.presentation.api.rate_limit import FailedAttemptLimiter, begin_attempt
 from identity.presentation.schemas.requests import (
     AuthenticateUserRequest,
     RefreshTokenRequest,
     RegisterUserRequest,
+    SignupRequest,
 )
-from identity.presentation.schemas.responses import TokenResponse, UserResponse
+from identity.presentation.schemas.responses import (
+    CurrentUserResponse,
+    OrganizationSummary,
+    SignupResponse,
+    SignupStatusResponse,
+    TokenResponse,
+    UserResponse,
+    WorkspaceSummary,
+)
 
 router = APIRouter(prefix="/auth", tags=["Authentication & Identity"])
 
 
-def _to_http_exception(error: Error) -> HTTPException:
-    """Map domain Error to FastAPI HTTPException."""
-    status_map = {
-        "VALIDATION_ERROR": status.HTTP_400_BAD_REQUEST,
-        "INVALID_CREDENTIALS": status.HTTP_401_UNAUTHORIZED,
-        "UNAUTHORIZED": status.HTTP_401_UNAUTHORIZED,
-        "FORBIDDEN": status.HTTP_403_FORBIDDEN,
-        "NOT_FOUND": status.HTTP_404_NOT_FOUND,
-        "CONFLICT": status.HTTP_409_CONFLICT,
-        "RATE_LIMITED": status.HTTP_429_TOO_MANY_REQUESTS,
-        "INVARIANT_VIOLATION": status.HTTP_422_UNPROCESSABLE_ENTITY,
-    }
-    http_status = status_map.get(error.code, status.HTTP_500_INTERNAL_SERVER_ERROR)
-    return HTTPException(
-        status_code=http_status,
-        detail={"code": error.code, "message": error.message, "details": error.details},
+@asynccontextmanager
+async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+    """Give every running application its own rate-limit counters."""
+    app.state.failed_attempts = FailedAttemptLimiter()
+    yield
+
+
+def get_signup_policy(request: Request) -> SignupPolicy:
+    """The signup policy selected by the application settings."""
+    return SignupPolicy(request.app.state.settings.signup_mode)
+
+
+@router.get(
+    "/signup-status",
+    response_model=SignupStatusResponse,
+    summary="Tell whether signup is currently possible",
+)
+async def signup_status(
+    policy: SignupPolicy = Depends(get_signup_policy),
+    handler: GetSignupStatusHandler = Depends(inject(GetSignupStatusHandler)),
+) -> SignupStatusResponse:
+    """Endpoint dispatching GetSignupStatusQuery."""
+    result = await handler.handle(GetSignupStatusQuery(policy=policy))
+    return SignupStatusResponse(signup_open=result.value)
+
+
+@router.post(
+    "/signup",
+    response_model=SignupResponse,
+    status_code=status.HTTP_201_CREATED,
+    summary="Create an organization, its first workspace and its owner",
+)
+async def signup(
+    request: Request,
+    body: SignupRequest,
+    policy: SignupPolicy = Depends(get_signup_policy),
+    handler: SignupHandler = Depends(inject(SignupHandler)),
+) -> SignupResponse:
+    """Endpoint dispatching SignupCommand."""
+    attempt = begin_attempt(request, "signup", body.email)
+    result = await handler.handle(
+        SignupCommand(
+            email=body.email,
+            password=body.password,
+            organization_name=body.organization_name,
+            workspace_name=body.workspace_name,
+            policy=policy,
+        )
+    )
+    if result.is_failure:
+        raise to_http_exception(result.error)
+    attempt.succeeded()
+
+    dto = result.value
+    return SignupResponse(
+        **TokenResponse.model_validate(dto.tokens).model_dump(),
+        workspace=WorkspaceSummary(id=dto.workspace_id, name=dto.workspace_name),
     )
 
 
@@ -56,32 +127,26 @@ def _to_http_exception(error: Error) -> HTTPException:
     "/register",
     response_model=UserResponse,
     status_code=status.HTTP_201_CREATED,
-    summary="Register a new user",
+    summary="Add a colleague to your organization",
 )
 async def register(
-    request: RegisterUserRequest,
-    handler: RegisterUserHandler = Depends(),
+    body: RegisterUserRequest,
+    admin: CurrentUser = Depends(require_admin),
+    handler: RegisterUserHandler = Depends(inject(RegisterUserHandler)),
 ) -> UserResponse:
     """Endpoint dispatching RegisterUserCommand."""
     command = RegisterUserCommand(
-        tenant_id=request.tenant_id,
-        email=request.email,
-        password=request.password,
-        role=request.role,
+        tenant_id=admin.tenant_id,
+        granted_by_role=admin.role,
+        email=body.email,
+        password=body.password,
+        role=body.role,
     )
     result = await handler.handle(command)
     if result.is_failure:
-        raise _to_http_exception(result.error)
+        raise to_http_exception(result.error)
 
-    dto = result.value
-    return UserResponse(
-        id=dto.id,
-        tenant_id=dto.tenant_id,
-        email=dto.email,
-        role=dto.role,
-        created_at=dto.created_at,
-        last_login=dto.last_login,
-    )
+    return UserResponse.model_validate(result.value)
 
 
 @router.post(
@@ -91,33 +156,20 @@ async def register(
     summary="Authenticate user and issue tokens",
 )
 async def login(
-    request: AuthenticateUserRequest,
-    handler: AuthenticateUserHandler = Depends(),
+    request: Request,
+    body: AuthenticateUserRequest,
+    handler: AuthenticateUserHandler = Depends(inject(AuthenticateUserHandler)),
 ) -> TokenResponse:
     """Endpoint dispatching AuthenticateUserCommand."""
-    command = AuthenticateUserCommand(
-        email=request.email,
-        password=request.password,
+    attempt = begin_attempt(request, "login", body.email)
+    result = await handler.handle(
+        AuthenticateUserCommand(email=body.email, password=body.password)
     )
-    result = await handler.handle(command)
     if result.is_failure:
-        raise _to_http_exception(result.error)
+        raise to_http_exception(result.error)
+    attempt.succeeded()
 
-    dto = result.value
-    return TokenResponse(
-        access_token=dto.access_token,
-        refresh_token=dto.refresh_token,
-        token_type=dto.token_type,
-        expires_in_seconds=dto.expires_in_seconds,
-        user=UserResponse(
-            id=dto.user.id,
-            tenant_id=dto.user.tenant_id,
-            email=dto.user.email,
-            role=dto.user.role,
-            created_at=dto.user.created_at,
-            last_login=dto.user.last_login,
-        ),
-    )
+    return TokenResponse.model_validate(result.value)
 
 
 @router.post(
@@ -127,29 +179,44 @@ async def login(
     summary="Refresh access token using refresh token",
 )
 async def refresh_token(
-    request: RefreshTokenRequest,
-    handler: RefreshTokenHandler = Depends(),
+    body: RefreshTokenRequest,
+    handler: RefreshTokenHandler = Depends(inject(RefreshTokenHandler)),
 ) -> TokenResponse:
     """Endpoint dispatching RefreshTokenCommand."""
-    command = RefreshTokenCommand(refresh_token=request.refresh_token)
-    result = await handler.handle(command)
+    result = await handler.handle(RefreshTokenCommand(refresh_token=body.refresh_token))
     if result.is_failure:
-        raise _to_http_exception(result.error)
+        raise to_http_exception(result.error)
 
-    dto = result.value
-    return TokenResponse(
-        access_token=dto.access_token,
-        refresh_token=dto.refresh_token,
-        token_type=dto.token_type,
-        expires_in_seconds=dto.expires_in_seconds,
-        user=UserResponse(
-            id=dto.user.id,
-            tenant_id=dto.user.tenant_id,
-            email=dto.user.email,
-            role=dto.user.role,
-            created_at=dto.user.created_at,
-            last_login=dto.user.last_login,
-        ),
+    return TokenResponse.model_validate(result.value)
+
+
+@router.get(
+    "/me",
+    response_model=CurrentUserResponse,
+    summary="Describe the caller, their organization and its workspaces",
+)
+async def get_me(
+    caller: CurrentUser = Depends(get_current_user),
+    user_handler: GetUserHandler = Depends(inject(GetUserHandler)),
+    organization_handler: GetOrganizationHandler = Depends(inject(GetOrganizationHandler)),
+) -> CurrentUserResponse:
+    """Endpoint dispatching GetUserQuery and GetOrganizationQuery for the caller."""
+    user = await user_handler.handle(
+        GetUserQuery(user_id=caller.user_id, tenant_id=caller.tenant_id)
+    )
+    if user.is_failure:
+        raise to_http_exception(user.error)
+    organization = await organization_handler.handle(
+        GetOrganizationQuery(tenant_id=caller.tenant_id)
+    )
+    if organization.is_failure:
+        raise to_http_exception(organization.error)
+
+    org = organization.value
+    return CurrentUserResponse(
+        user=UserResponse.model_validate(user.value),
+        organization=OrganizationSummary(id=org.id, name=org.name, plan=org.plan.tier),
+        workspaces=[WorkspaceSummary.model_validate(w) for w in org.workspaces],
     )
 
 
@@ -157,24 +224,16 @@ async def refresh_token(
     "/users/{user_id}",
     response_model=UserResponse,
     status_code=status.HTTP_200_OK,
-    summary="Get user profile by user_id",
+    summary="Get a user of your organization",
 )
 async def get_user(
-    user_id: str,
-    handler: GetUserHandler = Depends(),
+    user_id: Annotated[str, Path(pattern=r"^[\w-]{1,36}$")],
+    caller: CurrentUser = Depends(get_current_user),
+    handler: GetUserHandler = Depends(inject(GetUserHandler)),
 ) -> UserResponse:
     """Endpoint dispatching GetUserQuery."""
-    query = GetUserQuery(user_id=user_id)
-    result = await handler.handle(query)
+    result = await handler.handle(GetUserQuery(user_id=user_id, tenant_id=caller.tenant_id))
     if result.is_failure:
-        raise _to_http_exception(result.error)
+        raise to_http_exception(result.error)
 
-    dto = result.value
-    return UserResponse(
-        id=dto.id,
-        tenant_id=dto.tenant_id,
-        email=dto.email,
-        role=dto.role,
-        created_at=dto.created_at,
-        last_login=dto.last_login,
-    )
+    return UserResponse.model_validate(result.value)

@@ -61,11 +61,14 @@ class StartVoiceSessionHandler(CommandHandler[StartVoiceSessionCommand, VoiceSes
         if not command.workspace_id or not command.agent_id or not command.conversation_id:
             return Result.fail(Error("VALIDATION_ERROR", "workspace_id, agent_id, and conversation_id required"))
 
-        fmt = AudioFormat(
-            sample_rate=command.sample_rate,
-            channels=command.channels,
-            encoding=command.encoding,
-        )
+        try:
+            fmt = AudioFormat(
+                sample_rate=command.sample_rate,
+                channels=command.channels,
+                encoding=command.encoding,
+            )
+        except ValueError as err:
+            return Result.fail(Error("VALIDATION_ERROR", str(err)))
 
         session = VoiceSessionFactory.create(
             workspace_id=WorkspaceId(command.workspace_id),

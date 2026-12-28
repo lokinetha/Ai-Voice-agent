@@ -46,6 +46,7 @@ from prompt.domain.ports.playbook_port import (
     PlaybookGoalData,
     PlaybookQueryPort,
 )
+from prompt.domain.ports.prompt_usage_port import PromptUsagePort
 from prompt.domain.repositories.prompt_repository import PromptRepository
 from prompt.domain.services.prompt_compilation_service import (
     PromptCompilationService,
@@ -79,6 +80,10 @@ class InMemoryPromptRepository(PromptRepository):
             return p
         return None
 
+    async def find_latest_published(self, prompt_id: PromptId) -> Prompt | None:
+        p = self.store.get(str(prompt_id.value))
+        return p if p and p.status.is_published else None
+
     async def save(self, aggregate: Prompt) -> None:
         self.store[str(aggregate.id.value)] = aggregate
 
@@ -102,6 +107,15 @@ class MockPlaybookQueryPort(PlaybookQueryPort):
         self, playbook_id: str, version_number: int | None = None
     ) -> PlaybookDataDTO | None:
         return self.data_map.get(playbook_id)
+
+
+class UnusedPrompts(PromptUsagePort):
+    """Test double for PromptUsagePort: no agent uses any prompt."""
+
+    async def published_agent_using(
+        self, workspace_id: WorkspaceId, prompt_id: PromptId
+    ) -> str | None:
+        return None
 
 
 class DummyUnitOfWork(UnitOfWork):
@@ -233,7 +247,7 @@ class TestPromptHandlers(unittest.TestCase):
             self.assertTrue(upd_res.is_success)
             self.assertEqual(upd_res.value.name, "Updated Prompt")
 
-            arch_h = ArchivePromptHandler(self.repo, self.uow)
+            arch_h = ArchivePromptHandler(self.repo, UnusedPrompts(), self.uow)
             arch_res = await arch_h.handle(
                 ArchivePromptCommand(prompt_id=p_id, reason="Obsolete")
             )

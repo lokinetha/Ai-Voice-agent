@@ -4,7 +4,9 @@ SQLAlchemy 2.x Repository Implementation for Conversation Aggregate Root.
 
 from __future__ import annotations
 
-from datetime import UTC
+from collections.abc import Sequence
+from datetime import UTC, datetime
+from typing import Any
 
 from shared.kernel.specification import Specification
 from shared.kernel.value_objects import (
@@ -17,7 +19,9 @@ from shared.kernel.value_objects import (
 )
 from sqlalchemy import delete as sql_delete
 from sqlalchemy import select
+from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import selectinload
 
 from conversation.domain.entities.conversation import Conversation
 from conversation.domain.entities.conversation_memory import ConversationMemory
@@ -26,6 +30,7 @@ from conversation.domain.entities.conversation_timeline import (
 )
 from conversation.domain.entities.message import Message
 from conversation.domain.entities.participant import Participant
+from conversation.domain.events.message_added import MessageAdded
 from conversation.domain.repositories.conversation_repository import (
     ConversationRepository,
 )
@@ -64,55 +69,108 @@ class SqlAlchemyConversationRepository(ConversationRepository):
         self._session = session
 
     async def get_by_id(self, id: ConversationId) -> Conversation | None:
-        """Retrieve Conversation aggregate by ID."""
-        stmt = select(ConversationModel).where(ConversationModel.id == str(id.value))
-        result = await self._session.execute(stmt)
-        model = result.scalar_one_or_none()
-        if model is None:
-            return None
-        return self._to_aggregate(model)
+        """Retrieve Conversation aggregate by ID, including all messages."""
+        model = await self._session.scalar(
+            select(ConversationModel)
+            .where(ConversationModel.id == str(id.value))
+            .options(selectinload(ConversationModel.messages))
+            .execution_options(populate_existing=True)
+        )
+        return None if model is None else self._to_aggregate(model, model.messages)
 
-    async def find_by_workspace(self, workspace_id: WorkspaceId) -> list[Conversation]:
-        """Find all Conversations in target Workspace."""
+    async def get_for_update(self, id: ConversationId) -> Conversation | None:
+        """Lock the conversation's row and load everything but its messages."""
+        model = await self._session.scalar(
+            select(ConversationModel)
+            .where(ConversationModel.id == str(id.value))
+            .with_for_update()
+            # The session may already hold this row as it was before we got the lock.
+            .execution_options(populate_existing=True)
+        )
+        return None if model is None else self._to_aggregate(model)
+
+    async def list_messages(
+        self, id: ConversationId, after_sequence: int | None = None, limit: int = 100
+    ) -> list[Message]:
+        """Page through a Conversation's messages in ascending sequence order."""
+        stmt = select(MessageModel).where(MessageModel.conversation_id == str(id.value))
+        if after_sequence is not None:
+            stmt = stmt.where(MessageModel.sequence_number > after_sequence)
+        models = await self._session.scalars(
+            stmt.order_by(MessageModel.sequence_number).limit(limit)
+        )
+        return [self._to_message(m) for m in models]
+
+    async def search(
+        self,
+        workspace_id: WorkspaceId,
+        agent_id: AgentId | None = None,
+        status: ConversationStatus | None = None,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> list[Conversation]:
+        """Find a Workspace's Conversations, newest first."""
         stmt = select(ConversationModel).where(
             ConversationModel.workspace_id == str(workspace_id.value)
         )
-        result = await self._session.execute(stmt)
-        return [self._to_aggregate(m) for m in result.scalars().all()]
-
-    async def find_by_agent(self, agent_id: AgentId) -> list[Conversation]:
-        """Find all Conversations handled by target Agent."""
-        stmt = select(ConversationModel).where(
-            ConversationModel.agent_id == str(agent_id.value)
+        if agent_id is not None:
+            stmt = stmt.where(ConversationModel.agent_id == str(agent_id.value))
+        if status is not None:
+            stmt = stmt.where(ConversationModel.status == status.value.value)
+        models = await self._session.scalars(
+            stmt.order_by(ConversationModel.created_at.desc(), ConversationModel.id)
+            .limit(limit)
+            .offset(offset)
+            .execution_options(populate_existing=True)
         )
-        result = await self._session.execute(stmt)
-        return [self._to_aggregate(m) for m in result.scalars().all()]
+        return [self._to_aggregate(m) for m in models]
 
     async def save(self, aggregate: Conversation) -> None:
-        """Persist or update Conversation aggregate root."""
-        stmt = select(ConversationModel).where(
-            ConversationModel.id == str(aggregate.id.value)
-        )
-        result = await self._session.execute(stmt)
-        existing = result.scalar_one_or_none()
-
-        if existing is None:
-            model = self._to_model(aggregate)
+        """Persist the conversation and the messages added to it since it was loaded."""
+        conversation_id = str(aggregate.id.value)
+        model = await self._session.get(ConversationModel, conversation_id)
+        if model is None:
+            model = ConversationModel(
+                id=conversation_id,
+                workspace_id=str(aggregate.workspace_id.value),
+                agent_id=str(aggregate.agent_id.value),
+                channel=aggregate.channel.value.value,
+                language=aggregate.language.code,
+                created_at=aggregate.created_at.value,
+                participants=[],
+            )
             self._session.add(model)
+            new_messages = list(aggregate.messages)
         else:
-            existing.status = aggregate.status.value.value
-            existing.duration_seconds = aggregate.metrics.duration_seconds
-            existing.total_messages = aggregate.metrics.total_messages
-            existing.agent_messages = aggregate.metrics.agent_messages
-            existing.customer_messages = aggregate.metrics.customer_messages
-            existing.turn_count = aggregate.metrics.turn_count
-            existing.version = aggregate.version
+            added = {e.message_id for e in aggregate.domain_events if isinstance(e, MessageAdded)}
+            new_messages = [m for m in aggregate.messages if str(m.id.value) in added]
 
-            if aggregate.summary is not None:
-                existing.summary_text = aggregate.summary.text
-                existing.summary_topics = list(aggregate.summary.key_topics)
-                existing.summary_sentiment = aggregate.summary.sentiment
-                existing.summary_actions = list(aggregate.summary.action_items)
+        model.status = aggregate.status.value.value
+        model.duration_seconds = aggregate.metrics.duration_seconds
+        model.total_messages = aggregate.metrics.total_messages
+        model.agent_messages = aggregate.metrics.agent_messages
+        model.customer_messages = aggregate.metrics.customer_messages
+        model.turn_count = aggregate.metrics.turn_count
+        model.version = aggregate.version
+        if aggregate.summary is not None:
+            model.summary_text = aggregate.summary.text
+            model.summary_topics = list(aggregate.summary.key_topics)
+            model.summary_sentiment = aggregate.summary.sentiment
+            model.summary_actions = list(aggregate.summary.action_items)
+
+        stored = {p.id: p for p in model.participants}
+        model.participants = [
+            self._apply_participant(stored.get(str(p.id.value)), p) for p in aggregate.participants
+        ]
+        await self._session.flush()
+
+        if new_messages:
+            await self._session.execute(
+                # Saving the same aggregate twice is harmless; a sequence number taken by
+                # another message still fails.
+                insert(MessageModel).on_conflict_do_nothing(index_elements=[MessageModel.id]),
+                [self._message_row(conversation_id, m) for m in new_messages],
+            )
 
     async def delete(self, aggregate: Conversation) -> None:
         """Delete Conversation aggregate from persistence."""
@@ -123,126 +181,81 @@ class SqlAlchemyConversationRepository(ConversationRepository):
 
     async def find(self, spec: Specification[Conversation]) -> list[Conversation]:
         """Find Conversation aggregates satisfying specification filter."""
-        stmt = select(ConversationModel)
-        result = await self._session.execute(stmt)
-        aggregates = [self._to_aggregate(m) for m in result.scalars().all()]
+        models = await self._session.scalars(
+            select(ConversationModel)
+            .options(selectinload(ConversationModel.messages))
+            .execution_options(populate_existing=True)
+        )
+        aggregates = [self._to_aggregate(m, m.messages) for m in models]
         return [a for a in aggregates if spec.is_satisfied_by(a)]
 
     async def count(self, spec: Specification[Conversation]) -> int:
         """Count Conversation aggregates satisfying specification filter."""
         return len(await self.find(spec))
 
-    def _to_model(self, aggregate: Conversation) -> ConversationModel:
-        """Map domain Conversation to ORM ConversationModel."""
-        summary_text = aggregate.summary.text if aggregate.summary else None
-        summary_topics = list(aggregate.summary.key_topics) if aggregate.summary else None
-        summary_sentiment = aggregate.summary.sentiment if aggregate.summary else None
-        summary_actions = list(aggregate.summary.action_items) if aggregate.summary else None
-
-        return ConversationModel(
-            id=str(aggregate.id.value),
-            workspace_id=str(aggregate.workspace_id.value),
-            agent_id=str(aggregate.agent_id.value),
-            channel=aggregate.channel.value.value,
-            language=aggregate.language.code,
-            status=aggregate.status.value.value,
-            duration_seconds=aggregate.metrics.duration_seconds,
-            total_messages=aggregate.metrics.total_messages,
-            agent_messages=aggregate.metrics.agent_messages,
-            customer_messages=aggregate.metrics.customer_messages,
-            turn_count=aggregate.metrics.turn_count,
-            summary_text=summary_text,
-            summary_topics=summary_topics,
-            summary_sentiment=summary_sentiment,
-            summary_actions=summary_actions,
-            version=aggregate.version,
-            created_at=aggregate.created_at.value,
-            participants=[
-                ParticipantModel(
-                    id=str(p.id.value),
-                    conversation_id=str(aggregate.id.value),
-                    name=p.name,
-                    role=p.role.value.value,
-                    external_id=p.external_id,
-                    is_active=p.is_active,
-                    created_at=p.created_at.value,
-                )
-                for p in aggregate.participants
-            ],
-            messages=[
-                MessageModel(
-                    id=str(m.id.value),
-                    conversation_id=str(aggregate.id.value),
-                    participant_id=str(m.participant_id.value),
-                    role=m.role.value.value,
-                    content=m.content,
-                    sequence_number=m.sequence_number,
-                    metadata_json=m.metadata,
-                    created_at=m.created_at.value,
-                )
-                for m in aggregate.messages
-            ],
-        )
+    @staticmethod
+    def _apply_participant(
+        model: ParticipantModel | None, participant: Participant
+    ) -> ParticipantModel:
+        """Update the participant's row, or create it."""
+        if model is None:
+            model = ParticipantModel(
+                id=str(participant.id.value),
+                external_id=participant.external_id,
+                role=participant.role.value.value,
+                created_at=participant.created_at.value,
+            )
+        model.name = participant.name
+        model.is_active = participant.is_active
+        return model
 
     @staticmethod
-    def _to_aggregate(model: ConversationModel) -> Conversation:
-        """Map ORM ConversationModel to domain Conversation aggregate root."""
-        created_at_dt = model.created_at
-        if created_at_dt and created_at_dt.tzinfo is None:
-            created_at_dt = created_at_dt.replace(tzinfo=UTC)
+    def _message_row(conversation_id: str, message: Message) -> dict[str, Any]:
+        return {
+            "id": str(message.id.value),
+            "conversation_id": conversation_id,
+            "participant_id": str(message.participant_id.value),
+            "role": message.role.value.value,
+            "content": message.content,
+            "sequence_number": message.sequence_number,
+            "metadata_json": message.metadata,
+            "created_at": message.created_at.value,
+        }
 
-        participants = []
-        for p in model.participants:
-            p_created = p.created_at
-            if p_created and p_created.tzinfo is None:
-                p_created = p_created.replace(tzinfo=UTC)
-            participants.append(
-                Participant(
-                    id=EntityId(p.id),
-                    name=p.name,
-                    role=ParticipantRole(RoleCategory(p.role)),
-                    external_id=p.external_id,
-                    is_active=p.is_active,
-                    created_at=Timestamp(p_created),
-                )
-            )
+    @staticmethod
+    def _to_timestamp(value: datetime) -> Timestamp:
+        return Timestamp(value if value.tzinfo else value.replace(tzinfo=UTC))
 
-        messages = []
-        for m in model.messages:
-            m_created = m.created_at
-            if m_created and m_created.tzinfo is None:
-                m_created = m_created.replace(tzinfo=UTC)
-            messages.append(
-                Message(
-                    id=MessageId(m.id),
-                    participant_id=EntityId(m.participant_id),
-                    role=ParticipantRole(RoleCategory(m.role)),
-                    content=m.content,
-                    sequence_number=m.sequence_number,
-                    metadata=m.metadata_json,
-                    created_at=Timestamp(m_created),
-                )
-            )
-
-        metrics = ConversationMetrics(
-            duration_seconds=model.duration_seconds,
-            total_messages=model.total_messages,
-            agent_messages=model.agent_messages,
-            customer_messages=model.customer_messages,
-            turn_count=model.turn_count,
+    @classmethod
+    def _to_message(cls, model: MessageModel) -> Message:
+        return Message(
+            id=MessageId(model.id),
+            participant_id=EntityId(model.participant_id),
+            role=ParticipantRole(RoleCategory(model.role)),
+            content=model.content,
+            sequence_number=model.sequence_number,
+            metadata=model.metadata_json,
+            created_at=cls._to_timestamp(model.created_at),
         )
+
+    @classmethod
+    def _to_aggregate(
+        cls, model: ConversationModel, message_models: Sequence[MessageModel] = ()
+    ) -> Conversation:
+        """Map ORM ConversationModel to domain Conversation aggregate root.
+
+        The timeline is not stored; memory is derived from the messages that were loaded.
+        """
+        messages = [cls._to_message(m) for m in message_models]
 
         summary = None
         if model.summary_text is not None:
             summary = ConversationSummary(
                 text=model.summary_text,
-                key_topics=tuple(model.summary_topics) if model.summary_topics else (),
+                key_topics=tuple(model.summary_topics or ()),
                 sentiment=model.summary_sentiment or "neutral",
-                action_items=tuple(model.summary_actions) if model.summary_actions else (),
+                action_items=tuple(model.summary_actions or ()),
             )
-
-        memory = ConversationMemory(id=EntityId())
-        timeline = ConversationTimeline(id=EntityId())
 
         return Conversation(
             id=ConversationId(model.id),
@@ -252,11 +265,33 @@ class SqlAlchemyConversationRepository(ConversationRepository):
             language=ConversationLanguage(code=model.language),
             status=ConversationStatus(ConversationStatusType(model.status)),
             summary=summary,
-            metrics=metrics,
-            participants=participants,
+            metrics=ConversationMetrics(
+                duration_seconds=model.duration_seconds,
+                total_messages=model.total_messages,
+                agent_messages=model.agent_messages,
+                customer_messages=model.customer_messages,
+                turn_count=model.turn_count,
+            ),
+            participants=[
+                Participant(
+                    id=EntityId(p.id),
+                    name=p.name,
+                    role=ParticipantRole(RoleCategory(p.role)),
+                    external_id=p.external_id,
+                    is_active=p.is_active,
+                    created_at=cls._to_timestamp(p.created_at),
+                )
+                for p in model.participants
+            ],
             messages=messages,
-            memory=memory,
-            timeline=timeline,
-            created_at=Timestamp(created_at_dt),
+            memory=ConversationMemory(
+                id=EntityId(),
+                context_window=[
+                    {"role": m.role.value.value.lower(), "content": m.content}
+                    for m in messages[-ConversationMemory.MAX_CONTEXT_ENTRIES :]
+                ],
+            ),
+            timeline=ConversationTimeline(id=EntityId()),
+            created_at=cls._to_timestamp(model.created_at),
             version=model.version,
         )

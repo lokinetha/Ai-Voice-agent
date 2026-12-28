@@ -19,9 +19,10 @@ from identity.domain.repositories.user_repository import UserRepository
 
 @dataclass(frozen=True)
 class GetUserQuery(Query):
-    """Query requesting user detail by user_id."""
+    """Query requesting a user of the caller's own organization."""
 
     user_id: str
+    tenant_id: str
 
 
 class GetUserHandler(QueryHandler[GetUserQuery, UserDTO]):
@@ -43,7 +44,7 @@ class GetUserHandler(QueryHandler[GetUserQuery, UserDTO]):
             return Result.fail(Error("VALIDATION_ERROR", "User ID cannot be empty"))
 
         user = await self._user_repo.get_by_id(UserId(query.user_id))
-        if user is None:
+        if user is None or str(user.tenant_id.value) != query.tenant_id:
             return Result.fail(Error("NOT_FOUND", f"User with ID '{query.user_id}' not found"))
 
         return Result.ok(UserMapper.to_dto(user))

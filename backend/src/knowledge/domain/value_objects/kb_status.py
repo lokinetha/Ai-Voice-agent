@@ -44,5 +44,9 @@ class KnowledgeBaseStatus(ValueObject):
         return cls(value=KBStatusType.INDEXING)
 
     @classmethod
+    def degraded(cls) -> KnowledgeBaseStatus:
+        return cls(value=KBStatusType.DEGRADED)
+
+    @classmethod
     def archived(cls) -> KnowledgeBaseStatus:
         return cls(value=KBStatusType.ARCHIVED)

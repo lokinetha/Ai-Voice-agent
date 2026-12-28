@@ -18,6 +18,8 @@ import asyncio
 import os
 import tempfile
 import unittest
+from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
 
 from agent_runtime.application.dto.agent_runtime_dto import (
     AgentConfigDTO,
@@ -41,6 +43,7 @@ from agent_runtime.infrastructure.adapters.fake_published_prompt_reader_adapter 
 from shared.config.settings import Settings, settings
 from voice.application.dto.voice_pipeline_dto import VoiceTurnInput
 from voice.application.services.voice_agent_pipeline import VoiceAgentPipeline
+from voice.domain.ports.tts_port import TTSProviderError
 from voice.domain.value_objects.audio_chunk import AudioChunk
 from voice.domain.value_objects.audio_format import AudioFormat
 from voice.infrastructure.adapters.fake_llm_runtime_adapter import (
@@ -68,17 +71,10 @@ class MockConversationAdapter:
 
 
 class MockPiperEngine:
-    """Mock PiperVoice engine capturing language selection during synthesis."""
+    """Mock PiperVoice engine."""
 
-    def __init__(self, audio_data: bytes = b"RIFF_MOCK_PIPER_AUDIO_PAYLOAD") -> None:
-        self.audio_data = audio_data
-        self.last_synthesized_text = ""
-
-    def synthesize_bytes(
-        self, text: str, voice_id: str, audio_format: AudioFormat
-    ) -> bytes:
-        self.last_synthesized_text = text
-        return self.audio_data
+    def synthesize(self, text: str, syn_config: object = None) -> list[SimpleNamespace]:
+        return [SimpleNamespace(audio_int16_bytes=b"\x00\x01" * 100, sample_rate=22050)]
 
 
 class TestMultilingualVoiceTurn(unittest.TestCase):
@@ -257,7 +253,10 @@ class TestMultilingualVoiceTurn(unittest.TestCase):
                 res_result = await pipeline_missing_model.execute_voice_turn(turn_input)
                 self.assertTrue(res_result.is_failure)
                 self.assertEqual(res_result.error.code, "TTS_FAILURE")
-                self.assertIn("not configured or missing", res_result.error.message.lower())
+                with self.assertRaises(TTSProviderError) as ctx:
+                    await piper_adapter.synthesize_speech(telugu_text, "default", AudioFormat())
+                self.assertEqual(ctx.exception.code, "MODEL_NOT_FOUND")
+                self.assertIn("not configured or missing", ctx.exception.message)
             finally:
                 if old_te_env is not None:
                     os.environ["PIPER_TE_MODEL_PATH"] = old_te_env
@@ -298,20 +297,24 @@ class TestMultilingualVoiceTurn(unittest.TestCase):
         self.assertIn("en-IN", settings.supported_languages)
         self.assertIn("te-IN", settings.supported_languages)
 
-        adapter = PiperTTSAdapter(piper_engine=MockPiperEngine())
-        en_path = adapter.get_model_path_for_language("en-IN")
-        self.assertEqual(en_path, settings.piper_en_model_path)
+        with patch.dict("os.environ", {"PIPER_EN_MODEL_PATH": __file__}):
+            adapter = PiperTTSAdapter(piper_engine=MockPiperEngine())
+            self.assertEqual(adapter.get_model_path_for_language("en-IN"), __file__)
 
     def test_local_whisper_transcription_mode_for_telugu(self) -> None:
         """Verify Whisper uses transcription mode (task='transcribe') for Telugu."""
         async def run() -> None:
-            whisper_adapter = LocalWhisperSTTAdapter(model_name="tiny")
-            chunk = AudioChunk(payload="నమస్కారం, ధన్యవాదాలు".encode())
+            engine = MagicMock()
+            engine.transcribe.return_value = {"text": " నమస్కారం, ధన్యవాదాలు ", "language": "te"}
+            whisper_adapter = LocalWhisperSTTAdapter(model_name="tiny", model_engine=engine)
+            chunk = AudioChunk(payload=bytes(3200))
             fmt = AudioFormat()
 
             res = await whisper_adapter.transcribe_detailed(chunk, fmt, language="te-IN")
             self.assertEqual(res.language, "te-IN")
             self.assertEqual(res.text, "నమస్కారం, ధన్యవాదాలు")
+            options = engine.transcribe.call_args.kwargs
+            self.assertEqual(options, {"task": "transcribe", "language": "te"})
 
         asyncio.run(run())
 

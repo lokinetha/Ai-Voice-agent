@@ -43,3 +43,8 @@ telugu_input.wav
 *.swp
 .DS_Store
 Thumbs.db
+
+# ── Local data ─────────────────────────────────────────────
+# Uploaded documents when running without Docker, and backups (README).
+/data/
+/backup/

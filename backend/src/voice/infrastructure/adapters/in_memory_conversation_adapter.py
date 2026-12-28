@@ -55,10 +55,12 @@ class InMemoryConversationAdapter(ConversationPort, ConversationContextPort):
         return self._store.append(conversation_id, role, content)
 
     async def get_conversation_history(
-        self, conversation_id: str
+        self, conversation_id: str, limit: int | None = None
     ) -> list[ConversationTurnDTO]:
         """Fetch history for Agent Runtime context (ConversationContextPort)."""
         raw_turns = self._store.get_history(conversation_id)
+        if limit is not None:
+            raw_turns = raw_turns[-limit:]
         return [
             ConversationTurnDTO(
                 message_id=t["id"],

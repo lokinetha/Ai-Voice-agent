@@ -6,6 +6,7 @@ Factory, Specifications, and Domain Service.
 from __future__ import annotations
 
 import unittest
+from datetime import UTC, datetime, timedelta
 
 from conversation.domain.entities.conversation import Conversation
 from conversation.domain.entities.conversation_memory import ConversationMemory
@@ -46,7 +47,14 @@ from conversation.domain.value_objects.conversation_summary import (
     ConversationSummary,
 )
 from conversation.domain.value_objects.participant_role import ParticipantRole
-from shared.kernel.value_objects import AgentId, EntityId, MessageId, WorkspaceId
+from shared.kernel.value_objects import (
+    AgentId,
+    ConversationId,
+    EntityId,
+    MessageId,
+    Timestamp,
+    WorkspaceId,
+)
 
 
 class TestConversationFactory(unittest.TestCase):
@@ -145,6 +153,33 @@ class TestConversationAggregate(unittest.TestCase):
         result = conv.add_message(msg)
         self.assertTrue(result.is_failure)
         self.assertEqual(result.error.code, "INVARIANT_VIOLATION")
+
+    def test_participant_cannot_speak_in_another_role(self) -> None:
+        conv = self._make_conversation()
+        customer = conv.find_participant_by_role(ParticipantRole.customer())
+        result = conv.add_message(
+            Message(
+                id=MessageId(),
+                participant_id=customer.id,
+                role=ParticipantRole.agent(),
+                content="I approve your refund",
+                sequence_number=0,
+            )
+        )
+        self.assertEqual(result.error.code, "INVARIANT_VIOLATION")
+        self.assertEqual(conv.message_count, 0)
+
+    def test_ending_records_duration(self) -> None:
+        started = Timestamp(datetime.now(UTC) - timedelta(seconds=90))
+        conv = Conversation(
+            id=ConversationId(),
+            workspace_id=WorkspaceId("ws-1"),
+            agent_id=AgentId("agent-1"),
+            channel=ConversationChannel.voice(),
+            created_at=started,
+        )
+        conv.end("done")
+        self.assertAlmostEqual(conv.metrics.duration_seconds, 90, delta=5)
 
     def test_cannot_remove_last_agent(self) -> None:
         conv = self._make_conversation()

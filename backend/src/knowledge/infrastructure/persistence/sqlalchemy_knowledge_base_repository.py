@@ -4,8 +4,6 @@ SQLAlchemy 2.x Repository Implementation for KnowledgeBase Aggregate Root.
 
 from __future__ import annotations
 
-from datetime import UTC
-
 from shared.kernel.specification import Specification
 from shared.kernel.value_objects import (
     DocumentId,
@@ -15,7 +13,7 @@ from shared.kernel.value_objects import (
     WorkspaceId,
 )
 from sqlalchemy import delete as sql_delete
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from knowledge.domain.entities.chunk import Chunk
@@ -49,182 +47,205 @@ class SqlAlchemyKnowledgeBaseRepository(KnowledgeBaseRepository):
 
     async def get_by_id(self, id: KnowledgeBaseId) -> KnowledgeBase | None:
         """Retrieve KnowledgeBase aggregate by ID."""
-        stmt = select(KnowledgeBaseModel).where(KnowledgeBaseModel.id == str(id.value))
-        result = await self._session.execute(stmt)
-        model = result.scalar_one_or_none()
-        if model is None:
-            return None
-        return self._to_aggregate(model)
+        model = await self._session.scalar(
+            select(KnowledgeBaseModel).where(KnowledgeBaseModel.id == id.value)
+        )
+        return None if model is None else self._to_aggregate(model)
+
+    async def get_for_update(self, kb_id: KnowledgeBaseId) -> KnowledgeBase | None:
+        """Load the current KnowledgeBase and lock it until the transaction ends."""
+        model = await self._session.scalar(
+            select(KnowledgeBaseModel)
+            .where(KnowledgeBaseModel.id == kb_id.value)
+            .with_for_update()
+            # The session may hold a copy read before another request changed the documents.
+            .execution_options(populate_existing=True)
+        )
+        return None if model is None else self._to_aggregate(model)
+
+    async def fail_interrupted_processing(self, reason: str) -> None:
+        """Mark documents left in PROCESSING as FAILED and unfinished reindexing as DEGRADED."""
+        await self._session.execute(
+            update(DocumentModel)
+            .where(DocumentModel.status == DocumentStatusType.PROCESSING.value)
+            .values(status=DocumentStatusType.FAILED.value, error_message=reason)
+        )
+        await self._session.execute(
+            update(KnowledgeBaseModel)
+            .where(KnowledgeBaseModel.status == KBStatusType.INDEXING.value)
+            .values(status=KBStatusType.DEGRADED.value)
+        )
+
+    async def find_by_document(self, document_id: DocumentId) -> KnowledgeBase | None:
+        """Find the KnowledgeBase that contains a document."""
+        model = await self._session.scalar(
+            select(KnowledgeBaseModel)
+            .join(DocumentModel, DocumentModel.kb_id == KnowledgeBaseModel.id)
+            .where(DocumentModel.id == document_id.value)
+        )
+        return None if model is None else self._to_aggregate(model)
+
+    async def get_chunks(self, document_id: DocumentId) -> list[Chunk]:
+        """Load the persisted chunks of a document in reading order."""
+        models = await self._session.scalars(
+            select(ChunkModel)
+            .where(ChunkModel.document_id == document_id.value)
+            .order_by(ChunkModel.sequence_index)
+        )
+        return [
+            Chunk(
+                id=EntityId(c.id),
+                text_content=c.text_content,
+                sequence_index=c.sequence_index,
+                token_count=c.token_count,
+                embedding_id=c.embedding_id,
+                created_at=Timestamp(c.created_at),
+            )
+            for c in models
+        ]
 
     async def get_by_workspace_and_name(
         self, workspace_id: WorkspaceId, name: str
     ) -> KnowledgeBase | None:
         """Find KnowledgeBase by workspace ID and name string."""
-        stmt = select(KnowledgeBaseModel).where(
-            KnowledgeBaseModel.workspace_id == str(workspace_id.value),
-            KnowledgeBaseModel.name == name.strip(),
+        model = await self._session.scalar(
+            select(KnowledgeBaseModel).where(
+                KnowledgeBaseModel.workspace_id == workspace_id.value,
+                KnowledgeBaseModel.name == name.strip(),
+            )
         )
-        result = await self._session.execute(stmt)
-        model = result.scalar_one_or_none()
-        if model is None:
-            return None
-        return self._to_aggregate(model)
+        return None if model is None else self._to_aggregate(model)
 
     async def find_by_workspace(
         self, workspace_id: WorkspaceId
     ) -> list[KnowledgeBase]:
-        """Find all KnowledgeBases belonging to target WorkspaceId."""
-        stmt = select(KnowledgeBaseModel).where(
-            KnowledgeBaseModel.workspace_id == str(workspace_id.value)
+        """Find all KnowledgeBases belonging to target WorkspaceId, oldest first."""
+        models = await self._session.scalars(
+            select(KnowledgeBaseModel)
+            .where(KnowledgeBaseModel.workspace_id == workspace_id.value)
+            .order_by(KnowledgeBaseModel.created_at)
         )
-        result = await self._session.execute(stmt)
-        models = result.scalars().all()
         return [self._to_aggregate(m) for m in models]
 
     async def save(self, aggregate: KnowledgeBase) -> None:
         """Persist or update KnowledgeBase aggregate root and all document child entities."""
-        stmt = select(KnowledgeBaseModel).where(
-            KnowledgeBaseModel.id == str(aggregate.id.value)
+        model = await self._session.scalar(
+            select(KnowledgeBaseModel).where(KnowledgeBaseModel.id == aggregate.id.value)
         )
-        result = await self._session.execute(stmt)
-        existing = result.scalar_one_or_none()
-
-        if existing is None:
+        if model is None:
             model = KnowledgeBaseModel(
-                id=str(aggregate.id.value),
-                workspace_id=str(aggregate.workspace_id.value),
-                name=aggregate.name,
-                description=aggregate.description,
-                status=aggregate.status.value.value,
-                top_k=aggregate.retrieval_policy.top_k,
-                similarity_threshold=aggregate.retrieval_policy.similarity_threshold,
-                strategy=aggregate.retrieval_policy.strategy,
-                reranking_enabled=aggregate.retrieval_policy.reranking_enabled,
-                version=aggregate.version,
+                id=aggregate.id.value,
+                workspace_id=aggregate.workspace_id.value,
                 created_at=aggregate.created_at.value,
-                documents=[
-                    DocumentModel(
-                        id=str(d.id.value),
-                        kb_id=str(aggregate.id.value),
-                        file_name=d.file_name,
-                        status=d.status.value.value,
-                        file_type=d.metadata.file_type,
-                        size_bytes=d.metadata.size_bytes,
-                        source_url=d.metadata.source_url,
-                        mime_type=d.metadata.mime_type,
-                        tags_json=d.metadata.tags,
-                        created_at=d.created_at.value,
-                        chunks=[
-                            ChunkModel(
-                                id=str(c.id.value),
-                                document_id=str(d.id.value),
-                                text_content=c.text_content,
-                                sequence_index=c.sequence_index,
-                                token_count=c.token_count,
-                                embedding_id=c.embedding_id,
-                                created_at=c.created_at.value,
-                            )
-                            for c in d.chunks
-                        ],
-                    )
-                    for d in aggregate.documents
-                ],
+                documents=[],
             )
             self._session.add(model)
-        else:
-            existing.name = aggregate.name
-            existing.description = aggregate.description
-            existing.status = aggregate.status.value.value
-            existing.top_k = aggregate.retrieval_policy.top_k
-            existing.similarity_threshold = aggregate.retrieval_policy.similarity_threshold
-            existing.strategy = aggregate.retrieval_policy.strategy
-            existing.reranking_enabled = aggregate.retrieval_policy.reranking_enabled
-            existing.version = aggregate.version
+
+        model.name = aggregate.name
+        model.description = aggregate.description
+        model.status = aggregate.status.value.value
+        model.top_k = aggregate.retrieval_policy.top_k
+        model.similarity_threshold = aggregate.retrieval_policy.similarity_threshold
+        model.strategy = aggregate.retrieval_policy.strategy
+        model.reranking_enabled = aggregate.retrieval_policy.reranking_enabled
+        model.version = aggregate.version
+        await self._save_documents(model, aggregate)
+
+    async def _save_documents(self, model: KnowledgeBaseModel, aggregate: KnowledgeBase) -> None:
+        """Bring the stored documents in line with the aggregate."""
+        stored = {d.id: d for d in model.documents}
+        current = {d.id.value: d for d in aggregate.documents}
+
+        for document_id in stored.keys() - current.keys():
+            model.documents.remove(stored[document_id])
+
+        for document_id, document in current.items():
+            row = stored.get(document_id)
+            if row is None:
+                row = DocumentModel(id=document_id, created_at=document.created_at.value)
+                model.documents.append(row)
+            row.file_name = document.file_name
+            row.status = document.status.value.value
+            row.error_message = document.error_message
+            row.chunk_count = document.chunk_count
+            row.file_type = document.metadata.file_type
+            row.size_bytes = document.metadata.size_bytes
+            row.source_url = document.metadata.source_url
+            row.mime_type = document.metadata.mime_type
+            row.tags_json = document.metadata.tags
+
+        # Chunks are only present on documents that were (re)indexed since loading.
+        reindexed = [d for d in aggregate.documents if d.chunks]
+        if not reindexed:
+            return
+        await self._session.flush()
+        for document in reindexed:
+            await self._session.execute(
+                sql_delete(ChunkModel).where(ChunkModel.document_id == document.id.value)
+            )
+            self._session.add_all(
+                ChunkModel(
+                    id=c.id.value,
+                    document_id=document.id.value,
+                    text_content=c.text_content,
+                    sequence_index=c.sequence_index,
+                    token_count=c.token_count,
+                    embedding_id=c.embedding_id,
+                    created_at=c.created_at.value,
+                )
+                for c in document.chunks
+            )
 
     async def delete(self, aggregate: KnowledgeBase) -> None:
         """Delete KnowledgeBase aggregate from persistence."""
-        stmt = sql_delete(KnowledgeBaseModel).where(
-            KnowledgeBaseModel.id == str(aggregate.id.value)
+        await self._session.execute(
+            sql_delete(KnowledgeBaseModel).where(KnowledgeBaseModel.id == aggregate.id.value)
         )
-        await self._session.execute(stmt)
 
     async def find(self, spec: Specification[KnowledgeBase]) -> list[KnowledgeBase]:
         """Find KnowledgeBase aggregates satisfying specification filter."""
-        stmt = select(KnowledgeBaseModel)
-        result = await self._session.execute(stmt)
-        models = result.scalars().all()
+        models = await self._session.scalars(select(KnowledgeBaseModel))
         aggregates = [self._to_aggregate(m) for m in models]
         return [a for a in aggregates if spec.is_satisfied_by(a)]
 
     async def count(self, spec: Specification[KnowledgeBase]) -> int:
         """Count KnowledgeBase aggregates satisfying specification filter."""
-        aggregates = await self.find(spec)
-        return len(aggregates)
+        return len(await self.find(spec))
 
     @staticmethod
     def _to_aggregate(model: KnowledgeBaseModel) -> KnowledgeBase:
         """Map ORM KnowledgeBaseModel to domain KnowledgeBase aggregate root."""
-        created_at_dt = model.created_at
-        if created_at_dt and created_at_dt.tzinfo is None:
-            created_at_dt = created_at_dt.replace(tzinfo=UTC)
-
-        policy = RetrievalPolicy(
-            top_k=model.top_k,
-            similarity_threshold=model.similarity_threshold,
-            strategy=model.strategy,
-            reranking_enabled=model.reranking_enabled,
-        )
-
-        documents = []
-        for d in model.documents:
-            doc_created_at = d.created_at
-            if doc_created_at and doc_created_at.tzinfo is None:
-                doc_created_at = doc_created_at.replace(tzinfo=UTC)
-
-            meta = DocumentMetadata(
-                file_type=d.file_type,
-                size_bytes=d.size_bytes,
-                source_url=d.source_url,
-                mime_type=d.mime_type,
-                tags=d.tags_json,
+        documents = [
+            Document(
+                id=DocumentId(d.id),
+                file_name=d.file_name,
+                metadata=DocumentMetadata(
+                    file_type=d.file_type,
+                    size_bytes=d.size_bytes,
+                    source_url=d.source_url,
+                    mime_type=d.mime_type,
+                    tags=d.tags_json,
+                ),
+                status=DocumentStatus(DocumentStatusType(d.status)),
+                created_at=Timestamp(d.created_at),
+                chunk_count=d.chunk_count,
+                error_message=d.error_message,
             )
-
-            chunks = []
-            for c in d.chunks:
-                c_created_at = c.created_at
-                if c_created_at and c_created_at.tzinfo is None:
-                    c_created_at = c_created_at.replace(tzinfo=UTC)
-
-                chunks.append(
-                    Chunk(
-                        id=EntityId(c.id),
-                        text_content=c.text_content,
-                        sequence_index=c.sequence_index,
-                        token_count=c.token_count,
-                        embedding_id=c.embedding_id,
-                        created_at=Timestamp(c_created_at),
-                    )
-                )
-
-            documents.append(
-                Document(
-                    id=DocumentId(d.id),
-                    file_name=d.file_name,
-                    metadata=meta,
-                    status=DocumentStatus(DocumentStatusType(d.status)),
-                    chunks=chunks,
-                    created_at=Timestamp(doc_created_at),
-                )
-            )
-
+            for d in model.documents
+        ]
         return KnowledgeBase(
             id=KnowledgeBaseId(model.id),
             workspace_id=WorkspaceId(model.workspace_id),
             name=model.name,
             description=model.description,
             status=KnowledgeBaseStatus(KBStatusType(model.status)),
-            retrieval_policy=policy,
+            retrieval_policy=RetrievalPolicy(
+                top_k=model.top_k,
+                similarity_threshold=model.similarity_threshold,
+                strategy=model.strategy,
+                reranking_enabled=model.reranking_enabled,
+            ),
             documents=documents,
-            created_at=Timestamp(created_at_dt),
+            created_at=Timestamp(model.created_at),
             version=model.version,
         )

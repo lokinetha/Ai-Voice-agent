@@ -4,13 +4,14 @@ CreatePlaybook Command and CommandHandler.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from shared.kernel.cqrs import Command, CommandHandler
 from shared.kernel.result import Error, Result
 from shared.kernel.unit_of_work import UnitOfWork
 from shared.kernel.value_objects import WorkspaceId
 
+from playbook.application.commands.playbook_content import PlaybookContent, build_persona
 from playbook.application.dto.playbook_dto import PlaybookDTO
 from playbook.application.mappers.playbook_mapper import PlaybookMapper
 from playbook.domain.factories.playbook_factory import PlaybookFactory
@@ -21,7 +22,6 @@ from playbook.domain.value_objects.communication_style import (
     PacingType,
     ToneType,
 )
-from playbook.domain.value_objects.persona import Persona
 from playbook.domain.value_objects.success_criteria import SuccessCriteria
 
 
@@ -41,6 +41,7 @@ class CreatePlaybookCommand(Command):
     pacing: str = "MODERATE"
     primary_metric: str = ""
     target_value: float = 0.0
+    content: PlaybookContent = field(default_factory=PlaybookContent)
 
 
 class CreatePlaybookHandler(CommandHandler[CreatePlaybookCommand, PlaybookDTO]):
@@ -61,29 +62,23 @@ class CreatePlaybookHandler(CommandHandler[CreatePlaybookCommand, PlaybookDTO]):
         if not command.name or not command.name.strip():
             return Result.fail(Error("VALIDATION_ERROR", "Playbook name cannot be empty"))
 
-        persona = None
-        if command.persona_name and command.persona_role:
-            try:
-                persona = Persona(
-                    name=command.persona_name,
-                    role=command.persona_role,
-                    description=command.persona_description,
-                    industry=command.persona_industry,
-                )
-            except ValueError as err:
-                return Result.fail(Error("VALIDATION_ERROR", str(err)))
+        persona = build_persona(
+            command.persona_name,
+            command.persona_role,
+            command.persona_description,
+            command.persona_industry,
+        )
+        if persona.is_failure:
+            return Result.fail(persona.error)
 
         try:
-            tone_enum = ToneType(command.tone.upper())
-            formality_enum = FormalityLevel(command.formality.upper())
-            pacing_enum = PacingType(command.pacing.upper())
             comm_style = CommunicationStyle(
-                tone=tone_enum,
-                formality=formality_enum,
-                pacing=pacing_enum,
+                tone=ToneType(command.tone.upper()),
+                formality=FormalityLevel(command.formality.upper()),
+                pacing=PacingType(command.pacing.upper()),
             )
-        except ValueError:
-            comm_style = CommunicationStyle.default()
+        except ValueError as err:
+            return Result.fail(Error("VALIDATION_ERROR", str(err)))
 
         success_criteria = None
         if command.primary_metric:
@@ -99,10 +94,14 @@ class CreatePlaybookHandler(CommandHandler[CreatePlaybookCommand, PlaybookDTO]):
             workspace_id=WorkspaceId(command.workspace_id),
             name=command.name,
             description=command.description,
-            persona=persona,
+            persona=persona.value,
             communication_style=comm_style,
             success_criteria=success_criteria,
         )
+
+        content_res = command.content.apply_to(pb)
+        if content_res.is_failure:
+            return Result.fail(content_res.error)
 
         async with self._uow:
             await self._repo.save(pb)

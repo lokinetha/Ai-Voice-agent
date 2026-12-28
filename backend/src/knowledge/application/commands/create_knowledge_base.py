@@ -17,7 +17,11 @@ from knowledge.domain.factories.knowledge_base_factory import KnowledgeBaseFacto
 from knowledge.domain.repositories.knowledge_base_repository import (
     KnowledgeBaseRepository,
 )
-from knowledge.domain.value_objects.retrieval_policy import RetrievalPolicy
+from knowledge.domain.value_objects.retrieval_policy import (
+    DEFAULT_SIMILARITY_THRESHOLD,
+    DEFAULT_TOP_K,
+    RetrievalPolicy,
+)
 
 
 @dataclass(frozen=True)
@@ -27,8 +31,8 @@ class CreateKnowledgeBaseCommand(Command):
     workspace_id: str
     name: str
     description: str = ""
-    top_k: int = 5
-    similarity_threshold: float = 0.7
+    top_k: int = DEFAULT_TOP_K
+    similarity_threshold: float = DEFAULT_SIMILARITY_THRESHOLD
     strategy: str = "hybrid"
 
 

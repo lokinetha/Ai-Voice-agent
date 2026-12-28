@@ -41,7 +41,17 @@ class DocumentResponse(BaseModel):
     metadata: DocumentMetadataResponse
     chunk_count: int
     created_at: datetime
+    error_message: str = Field(default="", description="Why processing failed")
     chunks: list[ChunkResponse] = Field(default_factory=list)
+
+
+class KnowledgePassageResponse(BaseModel):
+    """HTTP Response schema representing a passage found by semantic search."""
+
+    text: str
+    score: float = Field(..., description="Cosine similarity to the query")
+    document_id: str
+    file_name: str
 
 
 class KnowledgeBaseResponse(BaseModel):

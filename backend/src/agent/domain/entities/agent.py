@@ -140,49 +140,58 @@ class Agent(AggregateRoot[AgentId]):
         """Get tuple of assigned AgentPolicy entities."""
         return tuple(self._policies.values())
 
+    def ensure_editable(self) -> Result[None]:
+        """Refuse changes to an archived Agent."""
+        if self._status.is_archived:
+            return Result.fail(Error("INVALID_STATE", "Cannot update an archived Agent"))
+        return Result.ok(None)
+
     def update_name(self, new_name: str) -> Result[None]:
         """Update agent name."""
         if not new_name or not isinstance(new_name, str) or not new_name.strip():
             return Result.fail(Error("VALIDATION_ERROR", "Agent name cannot be empty"))
         self._name = new_name.strip()
-        self._raise_event(AgentUpdated(agent_id=str(self.id.value), workspace_id=str(self.workspace_id.value), updated_fields=("name",)))
+        self._record_update("name")
         return Result.ok(None)
 
     def set_playbook_id(self, playbook_id: PlaybookId) -> None:
         """Associate Playbook ID reference."""
         self._playbook_id = playbook_id
+        self._record_update("playbook_id")
 
     def set_prompt_id(self, prompt_id: PromptId) -> None:
         """Associate Prompt ID reference."""
         self._prompt_id = prompt_id
+        self._record_update("prompt_id")
 
     def update_voice_config(self, config: AgentVoiceConfig) -> Result[None]:
         """Update Voice configuration."""
         self._voice_config = config
-        self._raise_event(AgentUpdated(agent_id=str(self.id.value), workspace_id=str(self.workspace_id.value), updated_fields=("voice_config",)))
+        self._record_update("voice_config")
         return Result.ok(None)
 
     def update_llm_config(self, config: AgentLLMConfig) -> Result[None]:
         """Update LLM configuration."""
         self._llm_config = config
-        self._raise_event(AgentUpdated(agent_id=str(self.id.value), workspace_id=str(self.workspace_id.value), updated_fields=("llm_config",)))
+        self._record_update("llm_config")
         return Result.ok(None)
 
     def update_runtime_config(self, config: AgentRuntimeConfig) -> Result[None]:
         """Update Runtime configuration."""
         self._runtime_config = config
-        self._raise_event(AgentUpdated(agent_id=str(self.id.value), workspace_id=str(self.workspace_id.value), updated_fields=("runtime_config",)))
+        self._record_update("runtime_config")
         return Result.ok(None)
 
     def update_memory_config(self, config: AgentMemoryConfig) -> Result[None]:
         """Update Memory configuration."""
         self._memory_config = config
-        self._raise_event(AgentUpdated(agent_id=str(self.id.value), workspace_id=str(self.workspace_id.value), updated_fields=("memory_config",)))
+        self._record_update("memory_config")
         return Result.ok(None)
 
     def add_tool(self, tool: AgentTool) -> Result[None]:
         """Add tool entity to Agent."""
         self._tools[tool.id] = tool
+        self._record_update("tools")
         return Result.ok(None)
 
     def remove_tool(self, tool_id: EntityId) -> Result[None]:
@@ -190,12 +199,25 @@ class Agent(AggregateRoot[AgentId]):
         if tool_id not in self._tools:
             return Result.fail(Error("NOT_FOUND", f"Tool {tool_id.value} not found"))
         del self._tools[tool_id]
+        self._record_update("tools")
         return Result.ok(None)
 
     def add_policy(self, policy: AgentPolicy) -> Result[None]:
         """Add policy entity to Agent."""
         self._policies[policy.id] = policy
+        self._record_update("policies")
         return Result.ok(None)
+
+    def _record_update(self, field: str) -> None:
+        """Advance the concurrency version and raise AgentUpdated."""
+        self._version += 1
+        self._raise_event(
+            AgentUpdated(
+                agent_id=str(self.id.value),
+                workspace_id=str(self.workspace_id.value),
+                updated_fields=(field,),
+            )
+        )
 
     def publish(self) -> Result[None]:
         """Publish Agent to make it ready for voice streaming."""
@@ -234,6 +256,7 @@ class Agent(AggregateRoot[AgentId]):
             return Result.ok(None)
 
         self._status = AgentStatus.paused()
+        self._version += 1
         self._raise_event(
             AgentUnpublished(
                 agent_id=str(self.id.value),
@@ -249,6 +272,7 @@ class Agent(AggregateRoot[AgentId]):
             return Result.ok(None)
 
         self._status = AgentStatus.archived()
+        self._version += 1
         self._raise_event(
             AgentArchived(
                 agent_id=str(self.id.value),

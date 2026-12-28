@@ -10,6 +10,15 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 
 
+class ConversationPortError(Exception):
+    """A turn could not be recorded, e.g. the conversation is missing or has ended."""
+
+    def __init__(self, code: str, message: str) -> None:
+        super().__init__(message)
+        self.code = code
+        self.message = message
+
+
 class ConversationPort(ABC):
     """Abstract application port interfacing Voice bounded context with Conversation."""
 
@@ -26,5 +35,8 @@ class ConversationPort(ABC):
 
         Returns:
             Generated message ID string.
+
+        Raises:
+            ConversationPortError: If the message was not recorded.
         """
         ...

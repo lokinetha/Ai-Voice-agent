@@ -21,9 +21,11 @@ from conversation.domain.repositories.conversation_repository import (
 
 @dataclass(frozen=True)
 class GetConversationMessagesQuery(Query):
-    """Query requesting Messages for a Conversation."""
+    """Query requesting one page of a Conversation's Messages, in order."""
 
     conversation_id: str
+    after_sequence: int | None = None
+    limit: int = 100
 
 
 class GetConversationMessagesHandler(QueryHandler[GetConversationMessagesQuery, tuple[MessageDTO, ...]]):
@@ -37,9 +39,17 @@ class GetConversationMessagesHandler(QueryHandler[GetConversationMessagesQuery, 
         if not query.conversation_id:
             return Result.fail(Error("VALIDATION_ERROR", "Conversation ID cannot be empty"))
 
-        conv = await self._conv_repo.get_by_id(ConversationId(query.conversation_id))
-        if conv is None:
+        conversation_id = ConversationId(query.conversation_id)
+        messages = await self._conv_repo.list_messages(
+            conversation_id, after_sequence=query.after_sequence, limit=query.limit
+        )
+        # An empty first page is either a new conversation or a missing one.
+        is_first_page = query.after_sequence is None
+        if (
+            is_first_page
+            and not messages
+            and await self._conv_repo.get_by_id(conversation_id) is None
+        ):
             return Result.fail(Error("NOT_FOUND", f"Conversation '{query.conversation_id}' not found"))
 
-        dtos = tuple(ConversationMapper.to_message_dto(m) for m in conv.messages)
-        return Result.ok(dtos)
+        return Result.ok(tuple(ConversationMapper.to_message_dto(m) for m in messages))

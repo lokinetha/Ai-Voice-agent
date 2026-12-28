@@ -19,6 +19,7 @@ class AgentConfigDTO:
     model_name: str = "gemini-2.5-flash"
     temperature: float = 0.7
     max_output_tokens: int = 1024
+    history_window: int = 20
     metadata: dict[str, Any] = field(default_factory=dict)
 
 

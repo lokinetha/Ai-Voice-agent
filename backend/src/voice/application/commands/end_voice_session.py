@@ -24,10 +24,14 @@ from voice.domain.services.voice_session_lifecycle_service import (
 
 @dataclass(frozen=True)
 class EndVoiceSessionCommand(Command):
-    """Command requesting end/termination of an active VoiceSession."""
+    """Command requesting end/termination of an active VoiceSession.
+
+    ``error_message`` marks the session as failed instead of ended.
+    """
 
     session_id: str
     reason: str = "User hangup"
+    error_message: str = ""
 
 
 class EndVoiceSessionHandler(CommandHandler[EndVoiceSessionCommand, VoiceSessionDTO]):
@@ -59,7 +63,10 @@ class EndVoiceSessionHandler(CommandHandler[EndVoiceSessionCommand, VoiceSession
             return Result.fail(check_res.error)
 
         await self._telephony.terminate_call(connection_id=command.session_id)
-        session.end(reason=command.reason)
+        if command.error_message:
+            session.fail(command.error_message)
+        else:
+            session.end(reason=command.reason)
 
         async with self._uow:
             await self._repo.save(session)

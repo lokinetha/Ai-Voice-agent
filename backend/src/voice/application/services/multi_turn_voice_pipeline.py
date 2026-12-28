@@ -8,7 +8,7 @@ preserving workspace_id, agent_id, conversation_id, correlation_id, and full tur
 from __future__ import annotations
 
 import logging
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 from shared.kernel.result import Error, Result
 
@@ -64,16 +64,12 @@ class MultiTurnVoicePipeline:
         total_duration = 0.0
 
         for idx, t_input in enumerate(turn_inputs, start=1):
-            effective_input = VoiceTurnInput(
+            effective_input = replace(
+                t_input,
                 workspace_id=workspace_id,
                 agent_id=agent_id,
                 conversation_id=conversation_id,
-                audio_bytes=t_input.audio_bytes,
-                audio_file_path=t_input.audio_file_path,
-                output_audio_path=t_input.output_audio_path,
                 correlation_id=corr_id,
-                voice_id=t_input.voice_id,
-                language=t_input.language,
             )
 
             res = await self._pipeline.execute_voice_turn(effective_input)

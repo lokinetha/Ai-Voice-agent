@@ -14,9 +14,6 @@ from shared.kernel.value_objects import PlaybookId
 from playbook.application.dto.playbook_dto import PlaybookDTO
 from playbook.application.mappers.playbook_mapper import PlaybookMapper
 from playbook.domain.repositories.playbook_repository import PlaybookRepository
-from playbook.domain.services.playbook_validation_service import (
-    PlaybookValidationService,
-)
 
 
 @dataclass(frozen=True)
@@ -34,11 +31,9 @@ class PublishPlaybookHandler(CommandHandler[PublishPlaybookCommand, PlaybookDTO]
     def __init__(
         self,
         playbook_repository: PlaybookRepository,
-        validation_service: PlaybookValidationService,
         unit_of_work: UnitOfWork,
     ) -> None:
         self._repo = playbook_repository
-        self._val_svc = validation_service
         self._uow = unit_of_work
 
     async def handle(self, command: PublishPlaybookCommand) -> Result[PlaybookDTO]:
@@ -46,11 +41,6 @@ class PublishPlaybookHandler(CommandHandler[PublishPlaybookCommand, PlaybookDTO]
         pb = await self._repo.get_by_id(PlaybookId(command.playbook_id))
         if pb is None:
             return Result.fail(Error("NOT_FOUND", f"Playbook '{command.playbook_id}' not found"))
-
-        if not self._val_svc.can_publish(pb):
-            return Result.fail(
-                Error("INVARIANT_VIOLATION", "Playbook does not satisfy publishability requirements")
-            )
 
         pub_res = pb.publish(label=command.label, changelog=command.changelog)
         if pub_res.is_failure:

@@ -6,6 +6,7 @@ Orchestrates user credential validation and JWT token issuance.
 
 from __future__ import annotations
 
+import asyncio
 from dataclasses import dataclass
 from typing import Protocol
 
@@ -15,6 +16,7 @@ from shared.kernel.unit_of_work import UnitOfWork
 
 from identity.application.dto.user_dto import TokenResponseDTO
 from identity.application.mappers.user_mapper import UserMapper
+from identity.domain.entities.user import User
 from identity.domain.repositories.user_repository import UserRepository
 from identity.domain.services.authentication_service import AuthenticationService
 from identity.domain.value_objects.email import Email
@@ -30,8 +32,24 @@ class TokenServicePort(Protocol):
         ...
 
     def verify_refresh_token(self, token: str) -> dict[str, str]:
-        """Verify refresh token and return payload containing user_id."""
+        """Return the token's claims; raise ValueError unless it is a valid refresh token."""
         ...
+
+
+def issue_tokens(token_service: TokenServicePort, user: User) -> TokenResponseDTO:
+    """Create a fresh access/refresh token pair for ``user``."""
+    access_token, refresh_token, expires_in = token_service.create_token_pair(
+        user_id=str(user.id.value),
+        tenant_id=str(user.tenant_id.value),
+        role=user.role.value.value,
+    )
+    return TokenResponseDTO(
+        access_token=access_token,
+        refresh_token=refresh_token,
+        token_type="bearer",
+        expires_in_seconds=expires_in,
+        user=UserMapper.to_dto(user),
+    )
 
 
 @dataclass(frozen=True)
@@ -75,13 +93,14 @@ class AuthenticateUserHandler(CommandHandler[AuthenticateUserCommand, TokenRespo
 
         # 1. Fetch user by email
         user = await self._user_repo.get_by_email(email_vo)
-        if user is None:
-            return Result.fail(Error("INVALID_CREDENTIALS", "Invalid email or password"))
 
-        # 2. Authenticate via Domain Service
-        auth_result = self._auth_service.authenticate(user, command.password)
+        # 2. Authenticate via Domain Service (off the event loop: hashing takes ~0.3 s)
+        auth_result = await asyncio.to_thread(
+            self._auth_service.authenticate, user, command.password
+        )
         if auth_result.is_failure:
             return Result.fail(auth_result.error)
+        user = auth_result.value
 
         # 3. Persist login timestamp state change
         async with self._uow:
@@ -89,17 +108,4 @@ class AuthenticateUserHandler(CommandHandler[AuthenticateUserCommand, TokenRespo
             await self._uow.commit()
 
         # 4. Generate JWT tokens
-        access_token, refresh_token, expires_in = self._token_service.create_token_pair(
-            user_id=str(user.id.value),
-            tenant_id=str(user.tenant_id.value),
-            role=user.role.value.value,
-        )
-
-        dto = TokenResponseDTO(
-            access_token=access_token,
-            refresh_token=refresh_token,
-            token_type="bearer",
-            expires_in_seconds=expires_in,
-            user=UserMapper.to_dto(user),
-        )
-        return Result.ok(dto)
+        return Result.ok(issue_tokens(self._token_service, user))

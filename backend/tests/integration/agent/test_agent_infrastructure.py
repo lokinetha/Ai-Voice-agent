@@ -18,7 +18,7 @@ class TestAgentInfrastructure(unittest.TestCase):
 
         self.assertEqual(agent.name, "Infra Test Agent")
         self.assertEqual(agent.status.value, AgentStatusType.DRAFT)
-        self.assertEqual(agent.voice_config.tts_provider, "elevenlabs")
+        self.assertEqual(agent.voice_config.tts_provider, "piper")
         self.assertEqual(agent.llm_config.provider, "gemini")
 
 

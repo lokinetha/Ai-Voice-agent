@@ -18,11 +18,16 @@ class OrganizationRepository(Repository[Organization, OrganizationId]):
     """Domain Repository Interface for Organization Aggregate Root."""
 
     @abstractmethod
-    async def get_by_tenant(self, tenant_id: TenantId) -> Organization | None:
+    async def get_by_tenant(
+        self, tenant_id: TenantId, *, for_update: bool = False
+    ) -> Organization | None:
         """Find Organization by TenantId boundary.
 
         Args:
             tenant_id: TenantId value object.
+            for_update: Lock the organization until the transaction ends. Needed before any
+                change checked against the plan, or two concurrent changes could each pass
+                the check and together exceed the limit.
 
         Returns:
             Organization aggregate root if found, or None.

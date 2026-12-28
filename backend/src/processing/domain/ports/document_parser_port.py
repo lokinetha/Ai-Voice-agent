@@ -16,9 +16,12 @@ class DocumentParserPort(ABC):
 
         Args:
             file_content: Raw document bytes.
-            file_type: Document mime type or extension (e.g. "pdf", "docx").
+            file_type: File extension (e.g. "pdf", "docx").
 
         Returns:
-            Extracted text content string.
+            Extracted text content string, never blank.
+
+        Raises:
+            DocumentParsingError: If the content is unreadable or contains no text.
         """
         ...

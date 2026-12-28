@@ -4,6 +4,7 @@ AnalyzeConversation Command and CommandHandler.
 
 from __future__ import annotations
 
+import logging
 import time
 from dataclasses import dataclass
 
@@ -29,6 +30,8 @@ from processing.domain.repositories.conversation_analysis_repository import (
 )
 from processing.domain.value_objects.analysis_result import AnalysisResult
 
+logger = logging.getLogger(__name__)
+
 
 @dataclass(frozen=True)
 class AnalyzeConversationCommand(Command):
@@ -39,7 +42,7 @@ class AnalyzeConversationCommand(Command):
 
 
 class AnalyzeConversationHandler(CommandHandler[AnalyzeConversationCommand, ConversationAnalysisDTO]):
-    """Handler executing AnalyzeConversationCommand using ports and rule-based behavior analyzer."""
+    """Handler executing AnalyzeConversationCommand using ports and a behavior analyzer."""
 
     def __init__(
         self,
@@ -61,9 +64,13 @@ class AnalyzeConversationHandler(CommandHandler[AnalyzeConversationCommand, Conv
             return Result.fail(Error("VALIDATION_ERROR", "workspace_id and conversation_id required"))
 
         conv_data = await self._reader.get_completed_conversation(command.conversation_id)
-        if conv_data is None:
+        if conv_data is None or conv_data.workspace_id != command.workspace_id:
             return Result.fail(
-                Error("NOT_FOUND", f"Completed conversation '{command.conversation_id}' not found")
+                Error("NOT_FOUND", f"Conversation '{command.conversation_id}' not found")
+            )
+        if conv_data.status != "ENDED":
+            return Result.fail(
+                Error("INVALID_STATE", "End the conversation before analyzing it")
             )
 
         messages = await self._transcript.get_transcript_messages(command.conversation_id)
@@ -78,6 +85,8 @@ class AnalyzeConversationHandler(CommandHandler[AnalyzeConversationCommand, Conv
                 }
                 for m in conv_data.messages
             ]
+        if not messages:
+            return Result.fail(Error("INVALID_STATE", "The conversation has no messages to analyze"))
 
         analysis = ConversationAnalysisFactory.create(
             workspace_id=WorkspaceId(command.workspace_id),
@@ -85,7 +94,11 @@ class AnalyzeConversationHandler(CommandHandler[AnalyzeConversationCommand, Conv
         )
 
         analysis.start()
+        async with self._uow:
+            await self._repo.save(analysis)
+            await self._uow.commit()
 
+        # The transaction is closed: the analyzer may wait for an LLM.
         t0 = time.time()
         try:
             signals, patterns = await self._analyzer.analyze_messages(
@@ -108,8 +121,9 @@ class AnalyzeConversationHandler(CommandHandler[AnalyzeConversationCommand, Conv
                     summary=f"Extracted {len(signals)} behavioral signals and {len(patterns)} patterns",
                 )
             )
-        except Exception as err:
-            analysis.fail(str(err))
+        except Exception:
+            logger.exception("Analysis of conversation %s failed", command.conversation_id)
+            analysis.fail("An unexpected error occurred while analyzing the conversation")
 
         async with self._uow:
             await self._repo.save(analysis)

@@ -10,16 +10,23 @@ from datetime import UTC, datetime
 
 from shared.kernel.specification import Specification
 from shared.kernel.value_objects import EntityId, TenantId, Timestamp, UserId
-from sqlalchemy import DateTime, String, select
+from sqlalchemy import DateTime, String, select, text
 from sqlalchemy import delete as sql_delete
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
 from identity.domain.entities.user import User
-from identity.domain.repositories.user_repository import UserRepository
+from identity.domain.repositories.user_repository import (
+    EmailAlreadyRegisteredError,
+    UserRepository,
+)
 from identity.domain.value_objects.email import Email
 from identity.domain.value_objects.password_hash import PasswordHash
 from identity.domain.value_objects.user_role import RoleType, UserRole
+
+# Arbitrary application-wide key for pg_advisory_xact_lock.
+_FIRST_SIGNUP_LOCK = 7_231_905_114
 
 
 class Base(DeclarativeBase):
@@ -36,7 +43,7 @@ class UserModel(Base):
     org_id: Mapped[str] = mapped_column(String(36), nullable=False, index=True)
     email: Mapped[str] = mapped_column(String(255), unique=True, nullable=False, index=True)
     password_hash: Mapped[str] = mapped_column(String(255), nullable=False)
-    password_algorithm: Mapped[str] = mapped_column(String(50), nullable=False, default="argon2id")
+    password_algorithm: Mapped[str] = mapped_column(String(50), nullable=False, default="pbkdf2_sha256")
     role: Mapped[str] = mapped_column(String(50), nullable=False, default="MEMBER")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     last_login: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
@@ -71,13 +78,23 @@ class SqlAlchemyUserRepository(UserRepository):
             return None
         return self._to_aggregate(model)
 
-    async def get_by_api_key_hash(self, key_hash: str) -> User | None:
-        """Find User owning target API key hash (stub interface method)."""
-        # API keys in v2 are stored in api_keys table; stub return for aggregate lookup
-        return None
+    async def any_exists(self) -> bool:
+        """Whether any user is registered at all."""
+        return await self._session.scalar(select(UserModel.id).limit(1)) is not None
+
+    async def lock_first_signup(self) -> None:
+        """Make concurrent callers wait until the current transaction ends."""
+        await self._session.execute(
+            text("SELECT pg_advisory_xact_lock(:key)"), {"key": _FIRST_SIGNUP_LOCK}
+        )
 
     async def save(self, aggregate: User) -> None:
-        """Persist or update User aggregate root."""
+        """Persist or update User aggregate root.
+
+        Raises:
+            EmailAlreadyRegisteredError: If another user has the same email, including one
+                committed concurrently.
+        """
         stmt = select(UserModel).where(UserModel.id == str(aggregate.id.value))
         result = await self._session.execute(stmt)
         existing = result.scalar_one_or_none()
@@ -100,6 +117,12 @@ class SqlAlchemyUserRepository(UserRepository):
             existing.password_algorithm = aggregate.password_hash.algorithm
             existing.role = aggregate.role.value.value
             existing.last_login = aggregate.last_login.value if aggregate.last_login else None
+
+        try:
+            await self._session.flush()
+        except IntegrityError as err:
+            # Ids are random UUIDs, so the email is the only unique value that can collide.
+            raise EmailAlreadyRegisteredError(aggregate.email.value) from err
 
     async def delete(self, aggregate: User) -> None:
         """Delete User aggregate from persistence."""

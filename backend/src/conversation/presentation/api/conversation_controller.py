@@ -7,8 +7,16 @@ and translates Result outputs into HTTP responses. Zero business logic.
 
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends, HTTPException, status
-from shared.kernel.result import Error
+from fastapi import APIRouter, Depends, Query, status
+from shared.presentation.http import (
+    AccessControl,
+    Resource,
+    get_access,
+    get_read_access,
+    http_error,
+    inject,
+    to_http_exception,
+)
 
 from conversation.application.commands.add_message import (
     AddMessageCommand,
@@ -71,24 +79,6 @@ from conversation.presentation.schemas.responses import (
 )
 
 router = APIRouter(prefix="/conversations", tags=["Conversation Management"])
-
-
-def _to_http_exception(error: Error) -> HTTPException:
-    """Map domain Error to FastAPI HTTPException."""
-    status_map = {
-        "VALIDATION_ERROR": status.HTTP_400_BAD_REQUEST,
-        "UNAUTHORIZED": status.HTTP_401_UNAUTHORIZED,
-        "FORBIDDEN": status.HTTP_403_FORBIDDEN,
-        "NOT_FOUND": status.HTTP_404_NOT_FOUND,
-        "CONFLICT": status.HTTP_409_CONFLICT,
-        "INVALID_STATE": status.HTTP_422_UNPROCESSABLE_ENTITY,
-        "INVARIANT_VIOLATION": status.HTTP_422_UNPROCESSABLE_ENTITY,
-    }
-    http_status = status_map.get(error.code, status.HTTP_500_INTERNAL_SERVER_ERROR)
-    return HTTPException(
-        status_code=http_status,
-        detail={"code": error.code, "message": error.message, "details": error.details},
-    )
 
 
 def _to_msg_response(dto: MessageDTO) -> MessageResponse:
@@ -163,9 +153,13 @@ def _to_conv_response(dto: ConversationDTO) -> ConversationResponse:
 )
 async def start_conversation(
     request: StartConversationRequest,
-    handler: StartConversationHandler = Depends(),
+    handler: StartConversationHandler = Depends(inject(StartConversationHandler)),
+    access: AccessControl = Depends(get_access),
 ) -> ConversationResponse:
     """Endpoint dispatching StartConversationCommand."""
+    await access.require_workspace(request.workspace_id)
+    if await access.require(Resource.AGENT, request.agent_id) != request.workspace_id:
+        raise http_error("NOT_FOUND", f"Agent '{request.agent_id}' not found")
     command = StartConversationCommand(
         workspace_id=request.workspace_id,
         agent_id=request.agent_id,
@@ -176,7 +170,7 @@ async def start_conversation(
     )
     result = await handler.handle(command)
     if result.is_failure:
-        raise _to_http_exception(result.error)
+        raise to_http_exception(result.error)
     return _to_conv_response(result.value)
 
 
@@ -188,13 +182,15 @@ async def start_conversation(
 )
 async def get_conversation(
     conversation_id: str,
-    handler: GetConversationHandler = Depends(),
+    handler: GetConversationHandler = Depends(inject(GetConversationHandler)),
+    access: AccessControl = Depends(get_access),
 ) -> ConversationResponse:
     """Endpoint dispatching GetConversationQuery."""
+    await access.require(Resource.CONVERSATION, conversation_id)
     query = GetConversationQuery(conversation_id=conversation_id)
     result = await handler.handle(query)
     if result.is_failure:
-        raise _to_http_exception(result.error)
+        raise to_http_exception(result.error)
     return _to_conv_response(result.value)
 
 
@@ -207,9 +203,11 @@ async def get_conversation(
 async def add_message(
     conversation_id: str,
     request: AddMessageRequest,
-    handler: AddMessageHandler = Depends(),
+    handler: AddMessageHandler = Depends(inject(AddMessageHandler)),
+    access: AccessControl = Depends(get_access),
 ) -> ConversationResponse:
-    """Endpoint dispatching AddMessageCommand."""
+    """Append a message; ``messages`` in the response holds just the new message."""
+    await access.require(Resource.CONVERSATION, conversation_id)
     command = AddMessageCommand(
         conversation_id=conversation_id,
         participant_id=request.participant_id,
@@ -219,7 +217,7 @@ async def add_message(
     )
     result = await handler.handle(command)
     if result.is_failure:
-        raise _to_http_exception(result.error)
+        raise to_http_exception(result.error)
     return _to_conv_response(result.value)
 
 
@@ -228,16 +226,26 @@ async def add_message(
     response_model=list[MessageResponse],
     status_code=status.HTTP_200_OK,
     summary="Get Conversation Messages",
+    description=(
+        "Messages in order, one page at a time. If a full page is returned, request the next one "
+        "with `after_sequence` set to the last message's `sequence_number`."
+    ),
 )
 async def get_conversation_messages(
     conversation_id: str,
-    handler: GetConversationMessagesHandler = Depends(),
+    after_sequence: int | None = Query(default=None, ge=0, le=2**31 - 1),
+    limit: int = Query(default=100, ge=1, le=500),
+    handler: GetConversationMessagesHandler = Depends(inject(GetConversationMessagesHandler)),
+    access: AccessControl = Depends(get_access),
 ) -> list[MessageResponse]:
     """Endpoint dispatching GetConversationMessagesQuery."""
-    query = GetConversationMessagesQuery(conversation_id=conversation_id)
+    await access.require(Resource.CONVERSATION, conversation_id)
+    query = GetConversationMessagesQuery(
+        conversation_id=conversation_id, after_sequence=after_sequence, limit=limit
+    )
     result = await handler.handle(query)
     if result.is_failure:
-        raise _to_http_exception(result.error)
+        raise to_http_exception(result.error)
     return [_to_msg_response(m) for m in result.value]
 
 
@@ -249,17 +257,19 @@ async def get_conversation_messages(
 )
 async def pause_conversation(
     conversation_id: str,
-    request: PauseConversationRequest,
-    handler: PauseConversationHandler = Depends(),
+    request: PauseConversationRequest = PauseConversationRequest(),
+    handler: PauseConversationHandler = Depends(inject(PauseConversationHandler)),
+    access: AccessControl = Depends(get_access),
 ) -> ConversationResponse:
     """Endpoint dispatching PauseConversationCommand."""
+    await access.require(Resource.CONVERSATION, conversation_id)
     command = PauseConversationCommand(
         conversation_id=conversation_id,
         reason=request.reason,
     )
     result = await handler.handle(command)
     if result.is_failure:
-        raise _to_http_exception(result.error)
+        raise to_http_exception(result.error)
     return _to_conv_response(result.value)
 
 
@@ -271,13 +281,15 @@ async def pause_conversation(
 )
 async def resume_conversation(
     conversation_id: str,
-    handler: ResumeConversationHandler = Depends(),
+    handler: ResumeConversationHandler = Depends(inject(ResumeConversationHandler)),
+    access: AccessControl = Depends(get_access),
 ) -> ConversationResponse:
     """Endpoint dispatching ResumeConversationCommand."""
+    await access.require(Resource.CONVERSATION, conversation_id)
     command = ResumeConversationCommand(conversation_id=conversation_id)
     result = await handler.handle(command)
     if result.is_failure:
-        raise _to_http_exception(result.error)
+        raise to_http_exception(result.error)
     return _to_conv_response(result.value)
 
 
@@ -289,17 +301,19 @@ async def resume_conversation(
 )
 async def end_conversation(
     conversation_id: str,
-    request: EndConversationRequest,
-    handler: EndConversationHandler = Depends(),
+    request: EndConversationRequest = EndConversationRequest(),
+    handler: EndConversationHandler = Depends(inject(EndConversationHandler)),
+    access: AccessControl = Depends(get_access),
 ) -> ConversationResponse:
     """Endpoint dispatching EndConversationCommand."""
+    await access.require(Resource.CONVERSATION, conversation_id)
     command = EndConversationCommand(
         conversation_id=conversation_id,
         reason=request.reason,
     )
     result = await handler.handle(command)
     if result.is_failure:
-        raise _to_http_exception(result.error)
+        raise to_http_exception(result.error)
     return _to_conv_response(result.value)
 
 
@@ -312,9 +326,11 @@ async def end_conversation(
 async def summarize_conversation(
     conversation_id: str,
     request: SummarizeConversationRequest,
-    handler: SummarizeConversationHandler = Depends(),
+    handler: SummarizeConversationHandler = Depends(inject(SummarizeConversationHandler)),
+    access: AccessControl = Depends(get_access),
 ) -> ConversationResponse:
     """Endpoint dispatching SummarizeConversationCommand."""
+    await access.require(Resource.CONVERSATION, conversation_id)
     command = SummarizeConversationCommand(
         conversation_id=conversation_id,
         summary_text=request.summary_text,
@@ -324,7 +340,7 @@ async def summarize_conversation(
     )
     result = await handler.handle(command)
     if result.is_failure:
-        raise _to_http_exception(result.error)
+        raise to_http_exception(result.error)
     return _to_conv_response(result.value)
 
 
@@ -332,17 +348,21 @@ async def summarize_conversation(
     "",
     response_model=list[ConversationResponse],
     status_code=status.HTTP_200_OK,
-    summary="List Conversations by Workspace",
+    summary="List Conversations by Workspace, newest first",
 )
 async def list_conversations(
     workspace_id: str,
-    handler: ListConversationsHandler = Depends(),
+    limit: int = Query(default=50, ge=1, le=200),
+    offset: int = Query(default=0, ge=0, le=1_000_000),
+    handler: ListConversationsHandler = Depends(inject(ListConversationsHandler)),
+    access: AccessControl = Depends(get_access),
 ) -> list[ConversationResponse]:
     """Endpoint dispatching ListConversationsQuery."""
-    query = ListConversationsQuery(workspace_id=workspace_id)
+    await access.require_workspace(workspace_id)
+    query = ListConversationsQuery(workspace_id=workspace_id, limit=limit, offset=offset)
     result = await handler.handle(query)
     if result.is_failure:
-        raise _to_http_exception(result.error)
+        raise to_http_exception(result.error)
     return [_to_conv_response(c) for c in result.value]
 
 
@@ -354,14 +374,27 @@ async def list_conversations(
 )
 async def search_conversations(
     request: SearchConversationRequest,
-    handler: SearchConversationHandler = Depends(),
+    handler: SearchConversationHandler = Depends(inject(SearchConversationHandler)),
+    access: AccessControl = Depends(get_read_access),
 ) -> list[ConversationResponse]:
     """Endpoint dispatching SearchConversationQuery."""
+    if request.workspace_id is not None:
+        workspace_id = await access.require_workspace(request.workspace_id)
+        if request.agent_id:
+            await access.require(Resource.AGENT, request.agent_id)
+    elif request.agent_id:
+        workspace_id = await access.require(Resource.AGENT, request.agent_id)
+    else:
+        raise http_error("VALIDATION_ERROR", "workspace_id or agent_id is required")
+
     query = SearchConversationQuery(
+        workspace_id=workspace_id,
         agent_id=request.agent_id,
         status=request.status,
+        limit=request.limit,
+        offset=request.offset,
     )
     result = await handler.handle(query)
     if result.is_failure:
-        raise _to_http_exception(result.error)
+        raise to_http_exception(result.error)
     return [_to_conv_response(c) for c in result.value]

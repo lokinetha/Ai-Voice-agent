@@ -43,15 +43,16 @@ class ReindexKnowledgeBaseHandler(CommandHandler[ReindexKnowledgeBaseCommand, Kn
 
     async def handle(self, command: ReindexKnowledgeBaseCommand) -> Result[KnowledgeBaseDTO]:
         """Execute KnowledgeBase reindexing initiation."""
-        kb = await self._kb_repo.get_by_id(KnowledgeBaseId(command.kb_id))
-        if kb is None:
-            return Result.fail(Error("NOT_FOUND", f"KnowledgeBase '{command.kb_id}' not found"))
-
-        reindex_res = self._indexing_service.validate_and_reindex(kb)
-        if reindex_res.is_failure:
-            return Result.fail(reindex_res.error)
-
         async with self._uow:
+            kb = await self._kb_repo.get_for_update(KnowledgeBaseId(command.kb_id))
+            if kb is None:
+                return Result.fail(Error("NOT_FOUND", f"KnowledgeBase '{command.kb_id}' not found"))
+
+            reindex_res = self._indexing_service.validate_and_reindex(kb)
+            if reindex_res.is_failure:
+                await self._uow.rollback()
+                return Result.fail(reindex_res.error)
+
             await self._kb_repo.save(kb)
             await self._uow.commit()
 

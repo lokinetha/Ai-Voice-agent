@@ -7,8 +7,17 @@ and translates Result outputs into HTTP responses. Zero business logic.
 
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends, HTTPException, status
-from shared.kernel.result import Error
+from collections.abc import Callable
+from typing import Annotated
+
+from fastapi import APIRouter, Depends, Path, status
+from shared.presentation.http import (
+    AccessControl,
+    Resource,
+    get_access,
+    inject,
+    to_http_exception,
+)
 
 from playbook.application.commands.archive_playbook import (
     ArchivePlaybookCommand,
@@ -21,6 +30,15 @@ from playbook.application.commands.create_playbook import (
 from playbook.application.commands.create_playbook_version import (
     CreatePlaybookVersionCommand,
     CreatePlaybookVersionHandler,
+)
+from playbook.application.commands.playbook_content import (
+    ExampleInput,
+    GoalInput,
+    ObjectionInput,
+    PlaybookContent,
+    RuleInput,
+    StageInput,
+    TransitionInput,
 )
 from playbook.application.commands.publish_playbook import (
     PublishPlaybookCommand,
@@ -47,6 +65,8 @@ from playbook.presentation.schemas.requests import (
     ArchivePlaybookRequest,
     CreatePlaybookRequest,
     CreatePlaybookVersionRequest,
+    GoalRequest,
+    PlaybookContentRequest,
     PublishPlaybookRequest,
     UpdatePlaybookRequest,
 )
@@ -67,21 +87,31 @@ from playbook.presentation.schemas.responses import (
 router = APIRouter(prefix="/playbooks", tags=["Playbook Management"])
 
 
-def _to_http_exception(error: Error) -> HTTPException:
-    """Map domain Error to FastAPI HTTPException."""
-    status_map = {
-        "VALIDATION_ERROR": status.HTTP_400_BAD_REQUEST,
-        "UNAUTHORIZED": status.HTTP_401_UNAUTHORIZED,
-        "FORBIDDEN": status.HTTP_403_FORBIDDEN,
-        "NOT_FOUND": status.HTTP_404_NOT_FOUND,
-        "CONFLICT": status.HTTP_409_CONFLICT,
-        "INVALID_STATE": status.HTTP_422_UNPROCESSABLE_ENTITY,
-        "INVARIANT_VIOLATION": status.HTTP_422_UNPROCESSABLE_ENTITY,
-    }
-    http_status = status_map.get(error.code, status.HTTP_500_INTERNAL_SERVER_ERROR)
-    return HTTPException(
-        status_code=http_status,
-        detail={"code": error.code, "message": error.message, "details": error.details},
+def _to_goal_input(goal: GoalRequest) -> GoalInput:
+    return GoalInput(**goal.model_dump())
+
+
+def _to_content(request: PlaybookContentRequest) -> PlaybookContent:
+    """Map the content lists of a request; ``None`` means "leave unchanged"."""
+
+    def convert[I, O](items: list[I] | None, build: Callable[[I], O]) -> tuple[O, ...] | None:
+        return None if items is None else tuple(build(item) for item in items)
+
+    return PlaybookContent(
+        goals=convert(request.goals, _to_goal_input),
+        stages=convert(
+            request.stages,
+            lambda s: StageInput(
+                name=s.name,
+                order=s.order,
+                description=s.description,
+                goals=tuple(_to_goal_input(g) for g in s.goals),
+            ),
+        ),
+        transitions=convert(request.transitions, lambda t: TransitionInput(**t.model_dump())),
+        rules=convert(request.rules, lambda r: RuleInput(**r.model_dump())),
+        objections=convert(request.objections, lambda o: ObjectionInput(**o.model_dump())),
+        examples=convert(request.examples, lambda e: ExampleInput(**e.model_dump())),
     )
 
 
@@ -223,9 +253,11 @@ def _to_playbook_response(dto: PlaybookDTO) -> PlaybookResponse:
 )
 async def create_playbook(
     request: CreatePlaybookRequest,
-    handler: CreatePlaybookHandler = Depends(),
+    handler: CreatePlaybookHandler = Depends(inject(CreatePlaybookHandler)),
+    access: AccessControl = Depends(get_access),
 ) -> PlaybookResponse:
     """Endpoint dispatching CreatePlaybookCommand."""
+    await access.require_workspace(request.workspace_id)
     command = CreatePlaybookCommand(
         workspace_id=request.workspace_id,
         name=request.name,
@@ -239,10 +271,11 @@ async def create_playbook(
         pacing=request.pacing,
         primary_metric=request.primary_metric,
         target_value=request.target_value,
+        content=_to_content(request),
     )
     result = await handler.handle(command)
     if result.is_failure:
-        raise _to_http_exception(result.error)
+        raise to_http_exception(result.error)
     return _to_playbook_response(result.value)
 
 
@@ -254,13 +287,15 @@ async def create_playbook(
 )
 async def get_playbook(
     playbook_id: str,
-    handler: GetPlaybookHandler = Depends(),
+    handler: GetPlaybookHandler = Depends(inject(GetPlaybookHandler)),
+    access: AccessControl = Depends(get_access),
 ) -> PlaybookResponse:
     """Endpoint dispatching GetPlaybookQuery."""
+    await access.require(Resource.PLAYBOOK, playbook_id)
     query = GetPlaybookQuery(playbook_id=playbook_id)
     result = await handler.handle(query)
     if result.is_failure:
-        raise _to_http_exception(result.error)
+        raise to_http_exception(result.error)
     return _to_playbook_response(result.value)
 
 
@@ -268,14 +303,16 @@ async def get_playbook(
     "/{playbook_id}",
     response_model=PlaybookResponse,
     status_code=status.HTTP_200_OK,
-    summary="Update Playbook metadata",
+    summary="Update Playbook",
 )
 async def update_playbook(
     playbook_id: str,
     request: UpdatePlaybookRequest,
-    handler: UpdatePlaybookHandler = Depends(),
+    handler: UpdatePlaybookHandler = Depends(inject(UpdatePlaybookHandler)),
+    access: AccessControl = Depends(get_access),
 ) -> PlaybookResponse:
     """Endpoint dispatching UpdatePlaybookCommand."""
+    await access.require(Resource.PLAYBOOK, playbook_id)
     command = UpdatePlaybookCommand(
         playbook_id=playbook_id,
         name=request.name,
@@ -284,10 +321,16 @@ async def update_playbook(
         persona_role=request.persona_role,
         persona_description=request.persona_description,
         persona_industry=request.persona_industry,
+        tone=request.tone,
+        formality=request.formality,
+        pacing=request.pacing,
+        primary_metric=request.primary_metric,
+        target_value=request.target_value,
+        content=_to_content(request),
     )
     result = await handler.handle(command)
     if result.is_failure:
-        raise _to_http_exception(result.error)
+        raise to_http_exception(result.error)
     return _to_playbook_response(result.value)
 
 
@@ -299,10 +342,12 @@ async def update_playbook(
 )
 async def publish_playbook(
     playbook_id: str,
-    request: PublishPlaybookRequest,
-    handler: PublishPlaybookHandler = Depends(),
+    request: PublishPlaybookRequest = PublishPlaybookRequest(),
+    handler: PublishPlaybookHandler = Depends(inject(PublishPlaybookHandler)),
+    access: AccessControl = Depends(get_access),
 ) -> PlaybookResponse:
     """Endpoint dispatching PublishPlaybookCommand."""
+    await access.require(Resource.PLAYBOOK, playbook_id)
     command = PublishPlaybookCommand(
         playbook_id=playbook_id,
         label=request.label,
@@ -310,7 +355,7 @@ async def publish_playbook(
     )
     result = await handler.handle(command)
     if result.is_failure:
-        raise _to_http_exception(result.error)
+        raise to_http_exception(result.error)
     return _to_playbook_response(result.value)
 
 
@@ -322,17 +367,19 @@ async def publish_playbook(
 )
 async def archive_playbook(
     playbook_id: str,
-    request: ArchivePlaybookRequest,
-    handler: ArchivePlaybookHandler = Depends(),
+    request: ArchivePlaybookRequest = ArchivePlaybookRequest(),
+    handler: ArchivePlaybookHandler = Depends(inject(ArchivePlaybookHandler)),
+    access: AccessControl = Depends(get_access),
 ) -> PlaybookResponse:
     """Endpoint dispatching ArchivePlaybookCommand."""
+    await access.require(Resource.PLAYBOOK, playbook_id)
     command = ArchivePlaybookCommand(
         playbook_id=playbook_id,
         reason=request.reason,
     )
     result = await handler.handle(command)
     if result.is_failure:
-        raise _to_http_exception(result.error)
+        raise to_http_exception(result.error)
     return _to_playbook_response(result.value)
 
 
@@ -344,10 +391,12 @@ async def archive_playbook(
 )
 async def create_playbook_version(
     playbook_id: str,
-    request: CreatePlaybookVersionRequest,
-    handler: CreatePlaybookVersionHandler = Depends(),
+    request: CreatePlaybookVersionRequest = CreatePlaybookVersionRequest(),
+    handler: CreatePlaybookVersionHandler = Depends(inject(CreatePlaybookVersionHandler)),
+    access: AccessControl = Depends(get_access),
 ) -> PlaybookResponse:
     """Endpoint dispatching CreatePlaybookVersionCommand."""
+    await access.require(Resource.PLAYBOOK, playbook_id)
     command = CreatePlaybookVersionCommand(
         playbook_id=playbook_id,
         label=request.label,
@@ -355,7 +404,7 @@ async def create_playbook_version(
     )
     result = await handler.handle(command)
     if result.is_failure:
-        raise _to_http_exception(result.error)
+        raise to_http_exception(result.error)
     return _to_playbook_response(result.value)
 
 
@@ -367,17 +416,19 @@ async def create_playbook_version(
 )
 async def get_playbook_version(
     playbook_id: str,
-    version_number: int,
-    handler: GetPlaybookVersionHandler = Depends(),
+    version_number: Annotated[int, Path(ge=1, le=2**31 - 1)],
+    handler: GetPlaybookVersionHandler = Depends(inject(GetPlaybookVersionHandler)),
+    access: AccessControl = Depends(get_access),
 ) -> PlaybookResponse:
     """Endpoint dispatching GetPlaybookVersionQuery."""
+    await access.require(Resource.PLAYBOOK, playbook_id)
     query = GetPlaybookVersionQuery(
         playbook_id=playbook_id,
         version_number=version_number,
     )
     result = await handler.handle(query)
     if result.is_failure:
-        raise _to_http_exception(result.error)
+        raise to_http_exception(result.error)
     return _to_playbook_response(result.value)
 
 
@@ -389,11 +440,13 @@ async def get_playbook_version(
 )
 async def list_playbooks(
     workspace_id: str,
-    handler: ListPlaybooksHandler = Depends(),
+    handler: ListPlaybooksHandler = Depends(inject(ListPlaybooksHandler)),
+    access: AccessControl = Depends(get_access),
 ) -> list[PlaybookResponse]:
     """Endpoint dispatching ListPlaybooksQuery."""
+    await access.require_workspace(workspace_id)
     query = ListPlaybooksQuery(workspace_id=workspace_id)
     result = await handler.handle(query)
     if result.is_failure:
-        raise _to_http_exception(result.error)
+        raise to_http_exception(result.error)
     return [_to_playbook_response(pb) for pb in result.value]

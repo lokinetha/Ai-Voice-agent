@@ -25,13 +25,13 @@ class PlanValidationService(DomainService):
             current_agent_count: Current count of agents in tenant.
 
         Returns:
-            Result indicating success or LIMIT_EXCEEDED Error.
+            Result indicating success or PLAN_LIMIT_EXCEEDED Error.
         """
         max_agents = organization.plan.max_agents
         if current_agent_count >= max_agents:
             return Result.fail(
                 Error(
-                    "LIMIT_EXCEEDED",
+                    "PLAN_LIMIT_EXCEEDED",
                     f"Agent quota reached for {organization.plan.tier.value} plan "
                     f"({current_agent_count}/{max_agents})",
                 )
@@ -46,7 +46,7 @@ class PlanValidationService(DomainService):
         if current_doc_count >= max_docs:
             return Result.fail(
                 Error(
-                    "LIMIT_EXCEEDED",
+                    "PLAN_LIMIT_EXCEEDED",
                     f"Knowledge Document quota reached for {organization.plan.tier.value} plan "
                     f"({current_doc_count}/{max_docs})",
                 )

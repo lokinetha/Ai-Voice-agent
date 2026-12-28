@@ -25,7 +25,7 @@ class ConversationAnalysisRepository(Repository[ConversationAnalysis, EntityId])
     async def find_by_workspace(
         self, workspace_id: WorkspaceId
     ) -> list[ConversationAnalysis]:
-        """Find all ConversationAnalysis records in target Workspace."""
+        """Find all ConversationAnalysis records in target Workspace, newest first."""
         ...
 
     @abstractmethod

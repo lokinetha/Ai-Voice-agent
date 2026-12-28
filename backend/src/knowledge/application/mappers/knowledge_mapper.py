@@ -4,6 +4,8 @@ KnowledgeMapper for mapping between Domain Aggregates/Entities and Application D
 
 from __future__ import annotations
 
+from collections.abc import Sequence
+
 from knowledge.application.dto.knowledge_dto import (
     ChunkDTO,
     DocumentDTO,
@@ -25,7 +27,7 @@ class KnowledgeMapper:
     def to_kb_dto(kb: KnowledgeBase, include_documents: bool = False) -> KnowledgeBaseDTO:
         """Map KnowledgeBase aggregate root to KnowledgeBaseDTO."""
         docs = (
-            tuple(KnowledgeMapper.to_document_dto(d, include_chunks=False) for d in kb.documents)
+            tuple(KnowledgeMapper.to_document_dto(d) for d in kb.documents)
             if include_documents
             else ()
         )
@@ -45,14 +47,8 @@ class KnowledgeMapper:
         )
 
     @staticmethod
-    def to_document_dto(doc: Document, include_chunks: bool = False) -> DocumentDTO:
-        """Map Document entity to DocumentDTO."""
-        chunks = (
-            tuple(KnowledgeMapper.to_chunk_dto(c) for c in doc.chunks)
-            if include_chunks
-            else ()
-        )
-
+    def to_document_dto(doc: Document, chunks: Sequence[Chunk] = ()) -> DocumentDTO:
+        """Map Document entity to DocumentDTO, with chunks if the caller loaded them."""
         return DocumentDTO(
             id=str(doc.id.value),
             file_name=doc.file_name,
@@ -60,7 +56,8 @@ class KnowledgeMapper:
             metadata=KnowledgeMapper.to_metadata_dto(doc.metadata),
             chunk_count=doc.chunk_count,
             created_at=doc.created_at.value,
-            chunks=chunks,
+            error_message=doc.error_message,
+            chunks=tuple(KnowledgeMapper.to_chunk_dto(c) for c in chunks),
         )
 
     @staticmethod

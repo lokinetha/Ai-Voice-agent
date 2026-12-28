@@ -11,12 +11,16 @@ from shared.kernel.value_object import ValueObject
 
 @dataclass(frozen=True)
 class AgentLLMConfig(ValueObject):
-    """AgentLLMConfig Value Object storing inference model parameters."""
+    """AgentLLMConfig Value Object storing inference model parameters.
+
+    ``max_tokens`` fits a spoken reply: a few sentences, also in token-heavy scripts such as
+    Telugu.
+    """
 
     provider: str = "gemini"
-    model: str = "gemini-2.0-flash"
-    temperature: float = 0.2
-    max_tokens: int = 500
+    model: str = "gemini-2.5-flash"
+    temperature: float = 0.5
+    max_tokens: int = 400
     context_window: int = 128000
 
     def _validate(self) -> None:
@@ -33,10 +37,4 @@ class AgentLLMConfig(ValueObject):
 
     @classmethod
     def default(cls) -> AgentLLMConfig:
-        return cls(
-            provider="gemini",
-            model="gemini-2.0-flash",
-            temperature=0.2,
-            max_tokens=500,
-            context_window=128000,
-        )
+        return cls()

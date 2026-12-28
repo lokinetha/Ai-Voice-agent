@@ -8,13 +8,18 @@ from dataclasses import dataclass
 
 from shared.kernel.value_object import ValueObject
 
+# Measured with gemini-embedding-001 (768 dimensions) on English and Telugu questions: passages
+# that answer the question scored 0.64-0.77, small talk and off-topic questions at most 0.61.
+DEFAULT_SIMILARITY_THRESHOLD = 0.6
+DEFAULT_TOP_K = 5
+
 
 @dataclass(frozen=True)
 class RetrievalPolicy(ValueObject):
     """RetrievalPolicy Value Object defining search and retrieval strategy."""
 
-    top_k: int = 5
-    similarity_threshold: float = 0.7
+    top_k: int = DEFAULT_TOP_K
+    similarity_threshold: float = DEFAULT_SIMILARITY_THRESHOLD
     strategy: str = "hybrid"
     reranking_enabled: bool = False
 
@@ -29,4 +34,4 @@ class RetrievalPolicy(ValueObject):
     @classmethod
     def default(cls) -> RetrievalPolicy:
         """Construct default hybrid retrieval policy."""
-        return cls(top_k=5, similarity_threshold=0.7, strategy="hybrid", reranking_enabled=False)
+        return cls()

@@ -44,6 +44,7 @@ class DocumentDTO:
     metadata: DocumentMetadataDTO
     chunk_count: int
     created_at: datetime
+    error_message: str
     chunks: tuple[ChunkDTO, ...] = ()
 
 

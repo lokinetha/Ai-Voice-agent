@@ -47,7 +47,7 @@ class TestOrganizationDomain(unittest.TestCase):
         # Attempt to create 2nd workspace under FREE plan (limit = 1)
         res = org.create_workspace("Secondary Workspace")
         self.assertTrue(res.is_failure)
-        self.assertEqual(res.error.code, "LIMIT_EXCEEDED")
+        self.assertEqual(res.error.code, "PLAN_LIMIT_EXCEEDED")
 
     def test_change_plan_upgrade_and_downgrade(self) -> None:
         org = OrganizationFactory.create(

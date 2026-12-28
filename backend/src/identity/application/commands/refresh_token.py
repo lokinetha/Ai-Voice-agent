@@ -12,9 +12,11 @@ from shared.kernel.cqrs import Command, CommandHandler
 from shared.kernel.result import Error, Result
 from shared.kernel.value_objects import UserId
 
-from identity.application.commands.authenticate_user import TokenServicePort
+from identity.application.commands.authenticate_user import (
+    TokenServicePort,
+    issue_tokens,
+)
 from identity.application.dto.user_dto import TokenResponseDTO
-from identity.application.mappers.user_mapper import UserMapper
 from identity.domain.repositories.user_repository import UserRepository
 
 
@@ -45,34 +47,15 @@ class RefreshTokenHandler(CommandHandler[RefreshTokenCommand, TokenResponseDTO])
         Returns:
             Result wrapping new TokenResponseDTO on success, or Error on failure.
         """
-        if not command.refresh_token:
-            return Result.fail(Error("VALIDATION_ERROR", "Refresh token cannot be empty"))
-
+        invalid = Error("UNAUTHORIZED", "Invalid or expired refresh token")
         try:
-            payload = self._token_service.verify_refresh_token(command.refresh_token)
-            user_id_str = payload.get("sub")
-            if not user_id_str:
-                return Result.fail(Error("UNAUTHORIZED", "Invalid token payload"))
-        except Exception as e:
-            return Result.fail(Error("UNAUTHORIZED", f"Invalid or expired refresh token: {e}"))
+            claims = self._token_service.verify_refresh_token(command.refresh_token)
+        except ValueError:
+            return Result.fail(invalid)
 
-        # Fetch user
-        user = await self._user_repo.get_by_id(UserId(user_id_str))
-        if user is None:
-            return Result.fail(Error("NOT_FOUND", "User not found"))
+        # The user may have been deleted, or changed role, since the token was issued.
+        user = await self._user_repo.get_by_id(UserId(claims["sub"]))
+        if user is None or str(user.tenant_id.value) != claims["tenant_id"]:
+            return Result.fail(invalid)
 
-        # Issue new token pair
-        access_token, new_refresh_token, expires_in = self._token_service.create_token_pair(
-            user_id=str(user.id.value),
-            tenant_id=str(user.tenant_id.value),
-            role=user.role.value.value,
-        )
-
-        dto = TokenResponseDTO(
-            access_token=access_token,
-            refresh_token=new_refresh_token,
-            token_type="bearer",
-            expires_in_seconds=expires_in,
-            user=UserMapper.to_dto(user),
-        )
-        return Result.ok(dto)
+        return Result.ok(issue_tokens(self._token_service, user))

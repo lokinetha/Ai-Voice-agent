@@ -11,6 +11,7 @@ from processing.application.dto.conversation_analysis_dto import (
 from processing.application.dto.processing_dto import (
     ChunkingStrategyDTO,
     EmbeddingStrategyDTO,
+    KnowledgePassageDTO,
     ProcessingJobDTO,
     ProcessingResultDTO,
     ProcessingTaskDTO,
@@ -23,6 +24,7 @@ __all__ = [
     "ConversationAnalysisDTO",
     "ConversationPatternDTO",
     "EmbeddingStrategyDTO",
+    "KnowledgePassageDTO",
     "ProcessingJobDTO",
     "ProcessingResultDTO",
     "ProcessingTaskDTO",

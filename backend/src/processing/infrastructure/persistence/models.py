@@ -100,12 +100,14 @@ class ConversationAnalysisModel(ProcessingBase):
         back_populates="analysis",
         cascade="all, delete-orphan",
         lazy="selectin",
+        order_by="BehavioralSignalModel.created_at",
     )
     patterns: Mapped[list[ConversationPatternModel]] = relationship(
         "ConversationPatternModel",
         back_populates="analysis",
         cascade="all, delete-orphan",
         lazy="selectin",
+        order_by="ConversationPatternModel.created_at",
     )
 
 

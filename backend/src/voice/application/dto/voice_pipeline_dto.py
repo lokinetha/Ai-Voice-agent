@@ -20,6 +20,7 @@ class VoiceTurnInput:
     correlation_id: str | None = None
     voice_id: str = "default"
     language: str | None = None
+    max_audio_seconds: float | None = None
 
 
 @dataclass(frozen=True)

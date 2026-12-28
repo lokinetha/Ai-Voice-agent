@@ -22,9 +22,8 @@ class TestPiperModelPathResolution(unittest.TestCase):
 
     def test_empty_cli_model_argument_falls_back_to_settings(self) -> None:
         """Verify empty CLI string fallback to settings.piper_model_path."""
-        adapter = PiperTTSAdapter(model_path="", config_path="")
+        adapter = PiperTTSAdapter(model_path="")
         self.assertEqual(adapter.model_path, settings.piper_model_path)
-        self.assertEqual(adapter.config_path, settings.piper_config_path)
 
     def test_relative_model_path_resolves_to_project_root(self) -> None:
         """Verify relative paths resolve relative to project_root."""

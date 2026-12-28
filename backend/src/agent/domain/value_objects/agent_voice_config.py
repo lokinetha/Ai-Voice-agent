@@ -12,13 +12,16 @@ from shared.kernel.value_objects import Language
 
 @dataclass(frozen=True)
 class AgentVoiceConfig(ValueObject):
-    """AgentVoiceConfig Value Object storing TTS provider parameters."""
+    """AgentVoiceConfig Value Object storing TTS provider parameters.
 
-    tts_provider: str
-    voice_id: str
+    The voice "default" is the one installed for ``language``.
+    """
+
+    tts_provider: str = "piper"
+    voice_id: str = "default"
     speed: float = 1.0
     pitch: float = 1.0
-    language: Language = Language("en-US")
+    language: Language = Language("en-IN")
 
     def _validate(self) -> None:
         if not self.tts_provider or not isinstance(self.tts_provider, str):
@@ -32,10 +35,4 @@ class AgentVoiceConfig(ValueObject):
 
     @classmethod
     def default(cls) -> AgentVoiceConfig:
-        return cls(
-            tts_provider="elevenlabs",
-            voice_id="21m00Tcm4TlvDq8ikWAM",  # Rachel default voice
-            speed=1.0,
-            pitch=1.0,
-            language=Language("en-US"),
-        )
+        return cls()

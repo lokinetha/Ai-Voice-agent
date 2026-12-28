@@ -9,6 +9,8 @@ from typing import Any
 
 from shared.kernel.value_object import ValueObject
 
+from knowledge.domain.value_objects.document_file_type import DocumentFileType
+
 
 @dataclass(frozen=True)
 class DocumentMetadata(ValueObject):
@@ -17,7 +19,7 @@ class DocumentMetadata(ValueObject):
     file_type: str
     size_bytes: int
     source_url: str | None = None
-    mime_type: str = "application/pdf"
+    mime_type: str = "application/octet-stream"
     tags: dict[str, Any] = field(default_factory=dict)
 
     def _validate(self) -> None:
@@ -32,12 +34,18 @@ class DocumentMetadata(ValueObject):
         file_type: str,
         size_bytes: int,
         source_url: str | None = None,
-        mime_type: str = "application/pdf",
+        mime_type: str | None = None,
         tags: dict[str, Any] | None = None,
     ) -> DocumentMetadata:
-        """Factory method constructing DocumentMetadata."""
+        """Factory method; without ``mime_type`` it is derived from the file type."""
+        file_type = file_type.strip().lower().lstrip(".")
+        if mime_type is None:
+            is_known = file_type in DocumentFileType
+            mime_type = (
+                DocumentFileType(file_type).mime_type if is_known else "application/octet-stream"
+            )
         return cls(
-            file_type=file_type.lower(),
+            file_type=file_type,
             size_bytes=size_bytes,
             source_url=source_url,
             mime_type=mime_type,

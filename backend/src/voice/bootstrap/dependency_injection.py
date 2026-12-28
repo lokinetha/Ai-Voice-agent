@@ -4,16 +4,22 @@ Voice Bounded Context Dependency Injection Bootstrap.
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 
-from shared.config.settings import load_env_file, resolve_llm_adapter, settings
+from shared.config.settings import resolve_llm_adapter, settings
 from shared.kernel.unit_of_work import UnitOfWork
 
 if TYPE_CHECKING:
+    from agent_runtime.application.services.agent_runtime_service import (
+        AgentRuntimeService,
+    )
     from sqlalchemy.ext.asyncio import AsyncSession
 
 from voice.application.commands.end_voice_session import (
     EndVoiceSessionHandler,
+)
+from voice.application.commands.execute_voice_turn import (
+    ExecuteVoiceTurnHandler,
 )
 from voice.application.commands.generate_agent_response import (
     GenerateAgentResponseHandler,
@@ -23,6 +29,9 @@ from voice.application.commands.process_audio_chunk import (
 )
 from voice.application.commands.process_transcript import (
     ProcessTranscriptHandler,
+)
+from voice.application.commands.record_voice_turn import (
+    RecordVoiceTurnHandler,
 )
 from voice.application.commands.start_voice_session import (
     StartVoiceSessionHandler,
@@ -40,6 +49,7 @@ from voice.application.services.multi_turn_voice_pipeline import (
     MultiTurnVoicePipeline,
 )
 from voice.application.services.voice_agent_pipeline import VoiceAgentPipeline
+from voice.application.services.voice_conversations import VoiceConversations
 from voice.domain.ports.audio_stream_port import AudioStreamPort
 from voice.domain.ports.conversation_port import ConversationPort
 from voice.domain.ports.llm_runtime_port import LLMRuntimePort
@@ -83,9 +93,11 @@ class VoiceContainer:
         stream_port: AudioStreamPort | None = None,
         llm_runtime_port: LLMRuntimePort | None = None,
         conversation_port: ConversationPort | None = None,
+        agent_runtime_service: AgentRuntimeService | None = None,
     ) -> None:
-        load_env_file()
+        """Without ``agent_runtime_service`` the handlers that talk to an agent are unavailable."""
         self._session = session
+        self._agent_runtime_service = agent_runtime_service
         if session is not None:
             from identity.bootstrap.dependency_injection import SqlAlchemyUnitOfWork
 
@@ -167,6 +179,25 @@ class VoiceContainer:
         return self._conversation_port
 
     @property
+    def agent_runtime_service(self) -> AgentRuntimeService:
+        if self._agent_runtime_service is None:
+            raise RuntimeError("VoiceContainer was created without an agent_runtime_service")
+        return self._agent_runtime_service
+
+    @property
+    def conversations(self) -> VoiceConversations:
+        """Access to the Conversation context through the container's database session."""
+        if self._session is None:
+            raise RuntimeError("VoiceContainer was created without a database session")
+        from conversation.bootstrap.dependency_injection import ConversationContainer
+
+        container = ConversationContainer(self._session)
+        return VoiceConversations(
+            start_conversation=container.get_start_conversation_handler(),
+            get_conversation=container.get_conversation_handler(),
+        )
+
+    @property
     def lifecycle_service(self) -> VoiceSessionLifecycleService:
         return self._lifecycle_service
 
@@ -176,7 +207,7 @@ class VoiceContainer:
 
     def create_single_turn_pipeline(
         self,
-        agent_runtime_service: Any,
+        agent_runtime_service: AgentRuntimeService,
         conversation_port: ConversationPort | None = None,
     ) -> VoiceAgentPipeline:
         """Create VoiceAgentPipeline with container's configured STT and TTS ports."""
@@ -190,7 +221,7 @@ class VoiceContainer:
 
     def create_multi_turn_pipeline(
         self,
-        agent_runtime_service: Any,
+        agent_runtime_service: AgentRuntimeService,
         conversation_port: ConversationPort | None = None,
     ) -> MultiTurnVoicePipeline:
         """Create MultiTurnVoicePipeline with container's configured STT and TTS ports."""
@@ -224,8 +255,20 @@ class VoiceContainer:
     def get_generate_agent_response_handler(self) -> GenerateAgentResponseHandler:
         return GenerateAgentResponseHandler(
             session_repository=self._session_repository,
-            llm_runtime_port=self._llm_runtime_port,
-            conversation_port=self._conversation_port,
+            agent_runtime_service=self.agent_runtime_service,
+            unit_of_work=self._uow,
+        )
+
+    def get_execute_voice_turn_handler(self) -> ExecuteVoiceTurnHandler:
+        return ExecuteVoiceTurnHandler(
+            pipeline=self.create_single_turn_pipeline(self.agent_runtime_service),
+            conversations=self.conversations,
+            unit_of_work=self._uow,
+        )
+
+    def get_record_voice_turn_handler(self) -> RecordVoiceTurnHandler:
+        return RecordVoiceTurnHandler(
+            session_repository=self._session_repository,
             unit_of_work=self._uow,
         )
 

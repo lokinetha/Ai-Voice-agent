@@ -6,6 +6,8 @@ Provider-independent fake LLM agent runtime adapter.
 
 from __future__ import annotations
 
+import re
+from collections.abc import AsyncGenerator
 from typing import Any
 
 from voice.domain.ports.llm_runtime_port import LLMRuntimePort
@@ -42,3 +44,8 @@ class FakeLLMRuntimeAdapter(LLMRuntimePort):
         if "hello" in prompt_text.lower() or "hi" in prompt_text.lower():
             return "Hello! How can I assist you today?"
         return f"Thank you for your message: '{prompt_text}'. I am here to help you."
+
+    async def generate_response_stream(self, *args: Any, **kwargs: Any) -> AsyncGenerator[str]:
+        """Yield the response word by word, like a streaming provider."""
+        for word in re.findall(r"\S+\s*", await self.generate_response(*args, **kwargs)):
+            yield word

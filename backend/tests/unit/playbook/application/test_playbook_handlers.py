@@ -39,9 +39,6 @@ from playbook.application.queries.list_playbooks import (
 from playbook.domain.entities.playbook import Playbook
 from playbook.domain.entities.playbook_goal import PlaybookGoal
 from playbook.domain.repositories.playbook_repository import PlaybookRepository
-from playbook.domain.services.playbook_validation_service import (
-    PlaybookValidationService,
-)
 from shared.kernel.domain_event import DomainEvent
 from shared.kernel.specification import Specification
 from shared.kernel.unit_of_work import UnitOfWork
@@ -67,6 +64,10 @@ class InMemoryPlaybookRepository(PlaybookRepository):
         if pb and pb.status.is_published and pb.version_info.version_number == version_number:
             return pb
         return None
+
+    async def find_latest_published(self, playbook_id: PlaybookId) -> Playbook | None:
+        pb = self.store.get(str(playbook_id.value))
+        return pb if pb and pb.status.is_published else None
 
     async def save(self, aggregate: Playbook) -> None:
         self.store[str(aggregate.id.value)] = aggregate
@@ -114,7 +115,6 @@ class TestPlaybookHandlers(unittest.TestCase):
     def setUp(self) -> None:
         self.repo = InMemoryPlaybookRepository()
         self.uow = DummyUnitOfWork()
-        self.val_svc = PlaybookValidationService()
 
     def test_create_and_get_playbook(self) -> None:
         async def run() -> None:
@@ -179,7 +179,7 @@ class TestPlaybookHandlers(unittest.TestCase):
             pb.add_goal(PlaybookGoal(id=EntityId(), name="Qualify lead"))
             await self.repo.save(pb)
 
-            pub_h = PublishPlaybookHandler(self.repo, self.val_svc, self.uow)
+            pub_h = PublishPlaybookHandler(self.repo, self.uow)
             pub_res = await pub_h.handle(
                 PublishPlaybookCommand(
                     playbook_id=pb_id,

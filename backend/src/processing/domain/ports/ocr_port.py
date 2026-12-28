@@ -18,6 +18,9 @@ class OCRPort(ABC):
             image_bytes: Raw image file bytes.
 
         Returns:
-            Extracted text content string.
+            Extracted text content string; blank if the image contains no text.
+
+        Raises:
+            DocumentParsingError: If the image is unreadable or OCR is not available.
         """
         ...
