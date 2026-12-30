@@ -16,6 +16,7 @@ from sqlalchemy import (
     Integer,
     String,
     Text,
+    UniqueConstraint,
 )
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
 
@@ -47,19 +48,20 @@ class ConversationModel(ConversationBase):
 
     # Summary
     summary_text: Mapped[str | None] = mapped_column(Text, nullable=True)
-    summary_topics: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
+    summary_topics: Mapped[list[str] | None] = mapped_column(JSON, nullable=True)
     summary_sentiment: Mapped[str | None] = mapped_column(String(50), nullable=True)
-    summary_actions: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
+    summary_actions: Mapped[list[str] | None] = mapped_column(JSON, nullable=True)
 
     version: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
 
     participants: Mapped[list[ParticipantModel]] = relationship(
-        "ParticipantModel", back_populates="conversation", cascade="all, delete-orphan", lazy="selectin"
+        "ParticipantModel", back_populates="conversation", cascade="all, delete-orphan", lazy="selectin",
+        order_by="ParticipantModel.created_at",
     )
+    # Loaded only on request and written with plain inserts: conversations can be very long.
     messages: Mapped[list[MessageModel]] = relationship(
-        "MessageModel", back_populates="conversation", cascade="all, delete-orphan", lazy="selectin",
-        order_by="MessageModel.sequence_number",
+        "MessageModel", viewonly=True, lazy="raise", order_by="MessageModel.sequence_number"
     )
 
 
@@ -85,10 +87,15 @@ class MessageModel(ConversationBase):
     """SQLAlchemy ORM Model mapping 'conversation_messages' table."""
 
     __tablename__ = "conversation_messages"
+    __table_args__ = (
+        UniqueConstraint(
+            "conversation_id", "sequence_number", name="uq_conversation_messages_sequence"
+        ),
+    )
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True)
     conversation_id: Mapped[str] = mapped_column(
-        String(36), ForeignKey("conversations.id", ondelete="CASCADE"), nullable=False, index=True
+        String(36), ForeignKey("conversations.id", ondelete="CASCADE"), nullable=False
     )
     participant_id: Mapped[str] = mapped_column(String(36), nullable=False)
     role: Mapped[str] = mapped_column(String(50), nullable=False)
@@ -96,5 +103,3 @@ class MessageModel(ConversationBase):
     sequence_number: Mapped[int] = mapped_column(Integer, nullable=False)
     metadata_json: Mapped[dict[str, Any]] = mapped_column("metadata", JSON, nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
-
-    conversation: Mapped[ConversationModel] = relationship("ConversationModel", back_populates="messages")

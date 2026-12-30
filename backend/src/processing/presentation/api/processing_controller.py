@@ -7,8 +7,15 @@ and translates Result outputs into HTTP responses. Zero business logic.
 
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends, HTTPException, status
-from shared.kernel.result import Error
+from fastapi import APIRouter, Depends, status
+from shared.presentation.http import (
+    AccessControl,
+    Resource,
+    get_access,
+    get_read_access,
+    inject,
+    to_http_exception,
+)
 
 from processing.application.commands.aggregate_behavior_patterns import (
     AggregateBehaviorPatternsCommand,
@@ -36,6 +43,7 @@ from processing.application.commands.process_document import (
 )
 from processing.application.dto.conversation_analysis_dto import (
     ConversationAnalysisDTO,
+    ConversationPatternDTO,
 )
 from processing.application.dto.processing_dto import ProcessingJobDTO
 from processing.application.queries.get_behavior_patterns import (
@@ -76,24 +84,6 @@ from processing.presentation.schemas.responses import (
 )
 
 router = APIRouter(prefix="/processing", tags=["Knowledge & Conversation Processing"])
-
-
-def _to_http_exception(error: Error) -> HTTPException:
-    """Map domain Error to FastAPI HTTPException."""
-    status_map = {
-        "VALIDATION_ERROR": status.HTTP_400_BAD_REQUEST,
-        "UNAUTHORIZED": status.HTTP_401_UNAUTHORIZED,
-        "FORBIDDEN": status.HTTP_403_FORBIDDEN,
-        "NOT_FOUND": status.HTTP_404_NOT_FOUND,
-        "CONFLICT": status.HTTP_409_CONFLICT,
-        "INVALID_STATE": status.HTTP_422_UNPROCESSABLE_ENTITY,
-        "INVARIANT_VIOLATION": status.HTTP_422_UNPROCESSABLE_ENTITY,
-    }
-    http_status = status_map.get(error.code, status.HTTP_500_INTERNAL_SERVER_ERROR)
-    return HTTPException(
-        status_code=http_status,
-        detail={"code": error.code, "message": error.message, "details": error.details},
-    )
 
 
 def _to_job_response(dto: ProcessingJobDTO) -> ProcessingJobResponse:
@@ -145,6 +135,19 @@ def _to_job_response(dto: ProcessingJobDTO) -> ProcessingJobResponse:
     )
 
 
+def _to_pattern_response(dto: ConversationPatternDTO) -> ConversationPatternResponse:
+    return ConversationPatternResponse(
+        id=dto.id,
+        pattern_name=dto.pattern_name,
+        category=dto.category,
+        description=dto.description,
+        frequency=dto.frequency,
+        confidence=dto.confidence,
+        sample_signal_ids=list(dto.sample_signal_ids),
+        conversation_references=list(dto.conversation_references),
+    )
+
+
 def _to_analysis_response(dto: ConversationAnalysisDTO) -> ConversationAnalysisResponse:
     res = None
     if dto.result is not None:
@@ -169,19 +172,7 @@ def _to_analysis_response(dto: ConversationAnalysisDTO) -> ConversationAnalysisR
         for s in dto.signals
     ]
 
-    patterns = [
-        ConversationPatternResponse(
-            id=p.id,
-            pattern_name=p.pattern_name,
-            category=p.category,
-            description=p.description,
-            frequency=p.frequency,
-            confidence=p.confidence,
-            sample_signal_ids=list(p.sample_signal_ids),
-            conversation_references=list(p.conversation_references),
-        )
-        for p in dto.patterns
-    ]
+    patterns = [_to_pattern_response(p) for p in dto.patterns]
 
     return ConversationAnalysisResponse(
         id=dto.id,
@@ -201,38 +192,37 @@ def _to_analysis_response(dto: ConversationAnalysisDTO) -> ConversationAnalysisR
     "/process",
     response_model=ProcessingJobResponse,
     status_code=status.HTTP_201_CREATED,
-    summary="Process Document end-to-end",
+    summary="Process the stored file of a Document again",
 )
 async def process_document(
     request: ProcessDocumentRequest,
-    handler: ProcessDocumentHandler = Depends(),
+    access: AccessControl = Depends(get_access),
+    handler: ProcessDocumentHandler = Depends(inject(ProcessDocumentHandler)),
 ) -> ProcessingJobResponse:
     """Endpoint dispatching ProcessDocumentCommand."""
+    await access.require_workspace(request.workspace_id)
     command = ProcessDocumentCommand(
         workspace_id=request.workspace_id,
         document_id=request.document_id,
-        storage_bucket=request.storage_bucket,
-        storage_key=request.storage_key,
-        file_type=request.file_type,
         chunk_size=request.chunk_size,
         chunk_overlap=request.chunk_overlap,
-        embedding_model=request.embedding_model,
     )
     result = await handler.handle(command)
     if result.is_failure:
-        raise _to_http_exception(result.error)
+        raise to_http_exception(result.error)
     return _to_job_response(result.value)
 
 
 @router.post(
     "/chunk",
+    dependencies=[Depends(get_read_access)],
     response_model=ChunkDocumentResponse,
     status_code=status.HTTP_200_OK,
     summary="Chunk document text",
 )
 async def chunk_document(
     request: ChunkDocumentRequest,
-    handler: ChunkDocumentHandler = Depends(),
+    handler: ChunkDocumentHandler = Depends(inject(ChunkDocumentHandler)),
 ) -> ChunkDocumentResponse:
     """Endpoint dispatching ChunkDocumentCommand."""
     command = ChunkDocumentCommand(
@@ -243,29 +233,28 @@ async def chunk_document(
     )
     result = await handler.handle(command)
     if result.is_failure:
-        raise _to_http_exception(result.error)
+        raise to_http_exception(result.error)
     return ChunkDocumentResponse(chunks=list(result.value))
 
 
 @router.post(
     "/embed",
+    dependencies=[Depends(get_access)],
     response_model=GenerateEmbeddingsResponse,
     status_code=status.HTTP_200_OK,
     summary="Generate vector embeddings",
 )
 async def generate_embeddings(
     request: GenerateEmbeddingsRequest,
-    handler: GenerateEmbeddingsHandler = Depends(),
+    handler: GenerateEmbeddingsHandler = Depends(inject(GenerateEmbeddingsHandler)),
 ) -> GenerateEmbeddingsResponse:
     """Endpoint dispatching GenerateEmbeddingsCommand."""
     command = GenerateEmbeddingsCommand(
         texts=tuple(request.texts),
-        model_name=request.model_name,
-        dimension=request.dimension,
     )
     result = await handler.handle(command)
     if result.is_failure:
-        raise _to_http_exception(result.error)
+        raise to_http_exception(result.error)
     return GenerateEmbeddingsResponse(vectors=[list(v) for v in result.value])
 
 
@@ -277,13 +266,15 @@ async def generate_embeddings(
 )
 async def get_processing_job(
     job_id: str,
-    handler: GetProcessingJobHandler = Depends(),
+    access: AccessControl = Depends(get_access),
+    handler: GetProcessingJobHandler = Depends(inject(GetProcessingJobHandler)),
 ) -> ProcessingJobResponse:
     """Endpoint dispatching GetProcessingJobQuery."""
+    await access.require(Resource.PROCESSING_JOB, job_id)
     query = GetProcessingJobQuery(job_id=job_id)
     result = await handler.handle(query)
     if result.is_failure:
-        raise _to_http_exception(result.error)
+        raise to_http_exception(result.error)
     return _to_job_response(result.value)
 
 
@@ -295,13 +286,15 @@ async def get_processing_job(
 )
 async def list_processing_jobs(
     workspace_id: str,
-    handler: ListProcessingJobsHandler = Depends(),
+    access: AccessControl = Depends(get_access),
+    handler: ListProcessingJobsHandler = Depends(inject(ListProcessingJobsHandler)),
 ) -> list[ProcessingJobResponse]:
     """Endpoint dispatching ListProcessingJobsQuery."""
+    await access.require_workspace(workspace_id)
     query = ListProcessingJobsQuery(workspace_id=workspace_id)
     result = await handler.handle(query)
     if result.is_failure:
-        raise _to_http_exception(result.error)
+        raise to_http_exception(result.error)
     return [_to_job_response(j) for j in result.value]
 
 
@@ -316,16 +309,19 @@ async def list_processing_jobs(
 )
 async def analyze_conversation(
     request: AnalyzeConversationRequest,
-    handler: AnalyzeConversationHandler = Depends(),
+    access: AccessControl = Depends(get_access),
+    handler: AnalyzeConversationHandler = Depends(inject(AnalyzeConversationHandler)),
 ) -> ConversationAnalysisResponse:
     """Endpoint dispatching AnalyzeConversationCommand."""
+    await access.require_workspace(request.workspace_id)
+    await access.require(Resource.CONVERSATION, request.conversation_id)
     command = AnalyzeConversationCommand(
         workspace_id=request.workspace_id,
         conversation_id=request.conversation_id,
     )
     result = await handler.handle(command)
     if result.is_failure:
-        raise _to_http_exception(result.error)
+        raise to_http_exception(result.error)
     return _to_analysis_response(result.value)
 
 
@@ -337,29 +333,20 @@ async def analyze_conversation(
 )
 async def detect_behavior_patterns(
     request: DetectBehaviorPatternsRequest,
-    handler: DetectBehaviorPatternsHandler = Depends(),
+    access: AccessControl = Depends(get_access),
+    handler: DetectBehaviorPatternsHandler = Depends(inject(DetectBehaviorPatternsHandler)),
 ) -> list[ConversationPatternResponse]:
     """Endpoint dispatching DetectBehaviorPatternsCommand."""
+    if request.conversation_id:
+        await access.require(Resource.CONVERSATION, request.conversation_id)
     command = DetectBehaviorPatternsCommand(
-        messages=tuple(request.messages),
+        messages=tuple(m.model_dump() for m in request.messages),
         conversation_id=request.conversation_id,
     )
     result = await handler.handle(command)
     if result.is_failure:
-        raise _to_http_exception(result.error)
-    return [
-        ConversationPatternResponse(
-            id=p.id,
-            pattern_name=p.pattern_name,
-            category=p.category,
-            description=p.description,
-            frequency=p.frequency,
-            confidence=p.confidence,
-            sample_signal_ids=list(p.sample_signal_ids),
-            conversation_references=list(p.conversation_references),
-        )
-        for p in result.value
-    ]
+        raise to_http_exception(result.error)
+    return [_to_pattern_response(p) for p in result.value]
 
 
 @router.post(
@@ -370,26 +357,16 @@ async def detect_behavior_patterns(
 )
 async def aggregate_behavior_patterns(
     workspace_id: str,
-    handler: AggregateBehaviorPatternsHandler = Depends(),
+    access: AccessControl = Depends(get_read_access),
+    handler: AggregateBehaviorPatternsHandler = Depends(inject(AggregateBehaviorPatternsHandler)),
 ) -> list[ConversationPatternResponse]:
     """Endpoint dispatching AggregateBehaviorPatternsCommand."""
+    await access.require_workspace(workspace_id)
     command = AggregateBehaviorPatternsCommand(workspace_id=workspace_id)
     result = await handler.handle(command)
     if result.is_failure:
-        raise _to_http_exception(result.error)
-    return [
-        ConversationPatternResponse(
-            id=p.id,
-            pattern_name=p.pattern_name,
-            category=p.category,
-            description=p.description,
-            frequency=p.frequency,
-            confidence=p.confidence,
-            sample_signal_ids=list(p.sample_signal_ids),
-            conversation_references=list(p.conversation_references),
-        )
-        for p in result.value
-    ]
+        raise to_http_exception(result.error)
+    return [_to_pattern_response(p) for p in result.value]
 
 
 @router.get(
@@ -400,13 +377,15 @@ async def aggregate_behavior_patterns(
 )
 async def get_conversation_analysis(
     analysis_id: str,
-    handler: GetConversationAnalysisHandler = Depends(),
+    access: AccessControl = Depends(get_access),
+    handler: GetConversationAnalysisHandler = Depends(inject(GetConversationAnalysisHandler)),
 ) -> ConversationAnalysisResponse:
     """Endpoint dispatching GetConversationAnalysisQuery."""
+    await access.require(Resource.ANALYSIS, analysis_id)
     query = GetConversationAnalysisQuery(analysis_id=analysis_id)
     result = await handler.handle(query)
     if result.is_failure:
-        raise _to_http_exception(result.error)
+        raise to_http_exception(result.error)
     return _to_analysis_response(result.value)
 
 
@@ -418,23 +397,13 @@ async def get_conversation_analysis(
 )
 async def get_behavior_patterns(
     workspace_id: str,
-    handler: GetBehaviorPatternsHandler = Depends(),
+    access: AccessControl = Depends(get_access),
+    handler: GetBehaviorPatternsHandler = Depends(inject(GetBehaviorPatternsHandler)),
 ) -> list[ConversationPatternResponse]:
     """Endpoint dispatching GetBehaviorPatternsQuery."""
+    await access.require_workspace(workspace_id)
     query = GetBehaviorPatternsQuery(workspace_id=workspace_id)
     result = await handler.handle(query)
     if result.is_failure:
-        raise _to_http_exception(result.error)
-    return [
-        ConversationPatternResponse(
-            id=p.id,
-            pattern_name=p.pattern_name,
-            category=p.category,
-            description=p.description,
-            frequency=p.frequency,
-            confidence=p.confidence,
-            sample_signal_ids=list(p.sample_signal_ids),
-            conversation_references=list(p.conversation_references),
-        )
-        for p in result.value
-    ]
+        raise to_http_exception(result.error)
+    return [_to_pattern_response(p) for p in result.value]

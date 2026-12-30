@@ -10,6 +10,10 @@ from knowledge.application.commands.delete_document import (
     DeleteDocumentCommand,
     DeleteDocumentHandler,
 )
+from knowledge.application.commands.recover_interrupted_processing import (
+    RecoverInterruptedProcessingCommand,
+    RecoverInterruptedProcessingHandler,
+)
 from knowledge.application.commands.reindex_knowledge_base import (
     ReindexKnowledgeBaseCommand,
     ReindexKnowledgeBaseHandler,
@@ -26,6 +30,8 @@ __all__ = [
     "UploadDocumentHandler",
     "DeleteDocumentCommand",
     "DeleteDocumentHandler",
+    "RecoverInterruptedProcessingCommand",
+    "RecoverInterruptedProcessingHandler",
     "ReindexKnowledgeBaseCommand",
     "ReindexKnowledgeBaseHandler",
 ]

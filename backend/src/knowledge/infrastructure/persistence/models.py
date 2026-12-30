@@ -16,6 +16,7 @@ from sqlalchemy import (
     Integer,
     String,
     Text,
+    UniqueConstraint,
 )
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
 
@@ -30,6 +31,7 @@ class KnowledgeBaseModel(KnowledgeBaseBase):
     """SQLAlchemy ORM Model mapping 'knowledge_bases' table."""
 
     __tablename__ = "knowledge_bases"
+    __table_args__ = (UniqueConstraint("workspace_id", "name", name="uq_knowledge_bases_name"),)
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True)
     workspace_id: Mapped[str] = mapped_column(String(36), nullable=False, index=True)
@@ -39,7 +41,7 @@ class KnowledgeBaseModel(KnowledgeBaseBase):
 
     # Retrieval policy fields
     top_k: Mapped[int] = mapped_column(Integer, nullable=False, default=5)
-    similarity_threshold: Mapped[float] = mapped_column(Float, nullable=False, default=0.7)
+    similarity_threshold: Mapped[float] = mapped_column(Float, nullable=False)
     strategy: Mapped[str] = mapped_column(String(50), nullable=False, default="hybrid")
     reranking_enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
 
@@ -47,7 +49,11 @@ class KnowledgeBaseModel(KnowledgeBaseBase):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
 
     documents: Mapped[list[DocumentModel]] = relationship(
-        "DocumentModel", back_populates="knowledge_base", cascade="all, delete-orphan", lazy="selectin"
+        "DocumentModel",
+        back_populates="knowledge_base",
+        cascade="all, delete-orphan",
+        lazy="selectin",
+        order_by="DocumentModel.created_at",
     )
 
 
@@ -62,19 +68,27 @@ class DocumentModel(KnowledgeBaseBase):
     )
     file_name: Mapped[str] = mapped_column(String(255), nullable=False)
     status: Mapped[str] = mapped_column(String(50), nullable=False, default="PENDING")
+    error_message: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    chunk_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
 
     # Embedded metadata
     file_type: Mapped[str] = mapped_column(String(50), nullable=False)
     size_bytes: Mapped[int] = mapped_column(Integer, nullable=False)
     source_url: Mapped[str | None] = mapped_column(String(1024), nullable=True)
-    mime_type: Mapped[str] = mapped_column(String(100), nullable=False, default="application/pdf")
+    mime_type: Mapped[str] = mapped_column(String(100), nullable=False)
     tags_json: Mapped[dict[str, Any]] = mapped_column("tags", JSON, nullable=False)
 
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
 
     knowledge_base: Mapped[KnowledgeBaseModel] = relationship("KnowledgeBaseModel", back_populates="documents")
+    # Never loaded implicitly: chunks are numerous and only GET document needs their text.
     chunks: Mapped[list[ChunkModel]] = relationship(
-        "ChunkModel", back_populates="document", cascade="all, delete-orphan", lazy="selectin"
+        "ChunkModel",
+        back_populates="document",
+        cascade="all, delete-orphan",
+        passive_deletes=True,
+        lazy="raise",
+        order_by="ChunkModel.sequence_index",
     )
 
 

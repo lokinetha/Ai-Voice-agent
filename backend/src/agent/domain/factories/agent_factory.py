@@ -24,11 +24,13 @@ class AgentFactory:
 
     @classmethod
     def create(
-        self,
+        cls,
         workspace_id: WorkspaceId,
         name: str,
         agent_type: AgentType | None = None,
         agent_id: AgentId | None = None,
+        voice_config: AgentVoiceConfig | None = None,
+        llm_config: AgentLLMConfig | None = None,
     ) -> Agent:
         """Create and initialize a new Agent aggregate root.
 
@@ -37,18 +39,14 @@ class AgentFactory:
             name: Agent name.
             agent_type: Optional AgentType (defaults to SALES if None).
             agent_id: Optional explicit AgentId.
+            voice_config: Optional voice settings (defaults to the installed voice).
+            llm_config: Optional LLM settings (defaults to AgentLLMConfig.default()).
 
         Returns:
             Initialized Agent aggregate root with recorded AgentCreated domain event.
         """
         a_id = agent_id or AgentId()
         a_type = agent_type or AgentType.sales()
-
-        # Defaults per type
-        voice_cfg = AgentVoiceConfig.default()
-        runtime_cfg = AgentRuntimeConfig.default()
-        llm_cfg = AgentLLMConfig.default()
-        memory_cfg = AgentMemoryConfig.default()
 
         default_policy = AgentPolicy.default_fallback()
 
@@ -58,10 +56,10 @@ class AgentFactory:
             name=name,
             type=a_type,
             status=AgentStatus.draft(),
-            voice_config=voice_cfg,
-            runtime_config=runtime_cfg,
-            llm_config=llm_cfg,
-            memory_config=memory_cfg,
+            voice_config=voice_config or AgentVoiceConfig.default(),
+            runtime_config=AgentRuntimeConfig.default(),
+            llm_config=llm_config or AgentLLMConfig.default(),
+            memory_config=AgentMemoryConfig.default(),
             tools=(),
             policies=(default_policy,),
         )

@@ -39,5 +39,5 @@ class ListDocumentsHandler(QueryHandler[ListDocumentsQuery, tuple[DocumentDTO, .
         if kb is None:
             return Result.fail(Error("NOT_FOUND", f"KnowledgeBase with ID '{query.kb_id}' not found"))
 
-        dtos = tuple(KnowledgeMapper.to_document_dto(d, include_chunks=False) for d in kb.documents)
+        dtos = tuple(KnowledgeMapper.to_document_dto(d) for d in kb.documents)
         return Result.ok(dtos)

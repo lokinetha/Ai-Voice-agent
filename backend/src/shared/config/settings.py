@@ -153,6 +153,9 @@ class Settings:
     def piper_te_model_path(self) -> str:
         raw = os.getenv("PIPER_TE_MODEL_PATH", "").strip()
         if not raw:
+            default_path = self.project_root / "models" / "te_IN-maya-medium.onnx"
+            if default_path.is_file():
+                return str(default_path)
             return ""
         return self._resolve_path(raw)
 
@@ -194,6 +197,63 @@ class Settings:
             return float(val)
         except ValueError:
             return 0.8
+
+    # ── Server ────────────────────────────────────────────────────────────
+
+    @property
+    def database_url(self) -> str:
+        return os.getenv("DATABASE_URL", "").strip()
+
+    @property
+    def jwt_secret(self) -> str:
+        return os.getenv("JWT_SECRET", "").strip()
+
+    @property
+    def signup_mode(self) -> str:
+        """Who may create an organization: 'first-user' (default), 'open' or 'closed'."""
+        return os.getenv("SIGNUP_MODE", "first-user").strip().lower()
+
+    @property
+    def cors_origins(self) -> list[str]:
+        raw = os.getenv("CORS_ORIGINS", "")
+        return [origin.strip() for origin in raw.split(",") if origin.strip()]
+
+    @property
+    def storage_dir(self) -> str:
+        return self._resolve_path(os.getenv("STORAGE_DIR", "data/storage").strip())
+
+    @property
+    def max_upload_bytes(self) -> int:
+        return int(os.getenv("MAX_UPLOAD_MB", "25")) * 1024 * 1024
+
+    # ── Knowledge retrieval ───────────────────────────────────────────────
+
+    @property
+    def qdrant_url(self) -> str:
+        """Qdrant server URL; empty selects the in-memory vector store."""
+        return os.getenv("QDRANT_URL", "").strip()
+
+    @property
+    def qdrant_api_key(self) -> str:
+        return os.getenv("QDRANT_API_KEY", "").strip()
+
+    @property
+    def embedding_provider(self) -> str:
+        """'gemini' or 'fake'; follows LLM_PROVIDER when unset."""
+        return os.getenv("EMBEDDING_PROVIDER", "").strip().lower() or self.llm_provider
+
+    @property
+    def embedding_model(self) -> str:
+        return os.getenv("EMBEDDING_MODEL", "gemini-embedding-001").strip()
+
+    @property
+    def embedding_dimension(self) -> int:
+        return int(os.getenv("EMBEDDING_DIMENSION", "768"))
+
+    @property
+    def analysis_model(self) -> str:
+        """Model for offline analysis and agent cloning; follows GEMINI_MODEL when unset."""
+        return os.getenv("ANALYSIS_MODEL", "").strip() or self.gemini_model
 
     def is_gemini_api_key_valid(self) -> bool:
         """Check if GEMINI_API_KEY is configured and not a placeholder."""

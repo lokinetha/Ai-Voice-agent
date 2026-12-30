@@ -12,7 +12,7 @@ class ObjectStoragePort(ABC):
 
     @abstractmethod
     async def store_object(self, bucket: str, key: str, data: bytes) -> str:
-        """Store binary data under a bucket and key.
+        """Store binary data under a bucket and key, replacing an existing object.
 
         Args:
             bucket: Storage bucket identifier.
@@ -34,5 +34,18 @@ class ObjectStoragePort(ABC):
 
         Returns:
             Binary payload bytes.
+
+        Raises:
+            ObjectNotFoundError: If no such object is stored.
+        """
+        ...
+
+    @abstractmethod
+    async def delete_object(self, bucket: str, key: str) -> None:
+        """Delete an object. Deleting a missing object is not an error.
+
+        Args:
+            bucket: Storage bucket identifier.
+            key: Storage object key path.
         """
         ...

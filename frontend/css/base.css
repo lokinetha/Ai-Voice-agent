@@ -1,0 +1,319 @@
+/*
+ * Colour carries one idea everywhere: teal is the person, marigold is the agent.
+ * The Talk sign, the transcript and the status labels all use it that way.
+ */
+:root {
+  color-scheme: light dark;
+
+  --ground: #f1f4f3;
+  --surface: #ffffff;
+  --ink: #16211e;
+  --ink-soft: #51605b;
+  --rule: #cbd5d1;
+  --rule-strong: #7d8c87;
+
+  --you: #0b5d57;
+  --you-ink: #ffffff;
+  --you-tint: #dcebe8;
+  --you-text: #0b5d57;
+  --agent: #f6b73c;
+  --agent-ink: #1b1a12;
+  --agent-tint: #fcebc8;
+  --good: #1f6b3a;
+  --waiting: #8a5a00;
+  --bad: #a8321f;
+  --bad-tint: #fae5e0;
+  --off: #56635f;
+  --focus: #0a4fb3;
+
+  /* Lettering like painted shop signs, using faces that ship with each system. */
+  --sign: 'Bahnschrift', 'DIN Alternate', 'Avenir Next Condensed', 'Roboto Condensed', 'sans-serif-condensed',
+    'Noto Sans Telugu', 'Nirmala UI', 'Gautami', sans-serif;
+  --text: 'Segoe UI', system-ui, -apple-system, Roboto, 'Noto Sans', 'Noto Sans Telugu', 'Nirmala UI', 'Gautami',
+    sans-serif;
+
+  --radius: 6px;
+  --gap: 1rem;
+  --edge: clamp(1rem, 4vw, 2rem);
+  --tabs: 0px;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --ground: #0f1614;
+    --surface: #18211e;
+    --ink: #e6eeeb;
+    --ink-soft: #a5b4af;
+    --rule: #33403c;
+    --rule-strong: #77877f;
+
+    --you: #0f6e66;
+    --you-tint: #15332f;
+    --you-text: #7ad3c8;
+    --agent: #e8a92f;
+    --agent-tint: #3a2d10;
+    --good: #7fcf9a;
+    --waiting: #e8bd6a;
+    --bad: #f2937f;
+    --bad-tint: #3b1c16;
+    --off: #46534f;
+    --focus: #8fc7ff;
+  }
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+[hidden] {
+  display: none !important;
+}
+
+body {
+  margin: 0;
+  background: var(--ground);
+  color: var(--ink);
+  font: 1rem/1.55 var(--text);
+  overflow-wrap: anywhere;
+  -webkit-text-size-adjust: 100%;
+}
+
+/* Telugu letters stack signs above and below the line and need more room. */
+:lang(te) {
+  font-size: 1.06em;
+  line-height: 1.8;
+}
+
+h1,
+h2,
+h3,
+p,
+ul,
+ol {
+  margin: 0;
+}
+
+ul,
+ol {
+  padding: 0;
+  list-style: none;
+}
+
+h1,
+h2 {
+  font-family: var(--sign);
+  font-weight: 600;
+  line-height: 1.2;
+  text-wrap: balance;
+}
+
+h1 {
+  font-size: clamp(1.75rem, 1.4rem + 1.6vw, 2.375rem);
+}
+
+h2 {
+  font-size: 1.25rem;
+}
+
+h3 {
+  font-size: 1rem;
+  font-weight: 600;
+}
+
+a {
+  color: var(--you-text);
+  text-underline-offset: 0.2em;
+}
+
+:focus-visible {
+  outline: 3px solid var(--focus);
+  outline-offset: 2px;
+  border-radius: 3px;
+}
+
+main:focus {
+  outline: none;
+}
+
+.icon {
+  flex: none;
+  width: 1.375rem;
+  height: 1.375rem;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.75;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.visually-hidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+/* ── Frame ─────────────────────────────────────────────── */
+
+#app {
+  display: flex;
+  flex-direction: column;
+  min-height: 100dvh;
+}
+
+#main {
+  flex: 1;
+  width: 100%;
+  padding-bottom: var(--tabs);
+}
+
+.view,
+.page {
+  max-width: 72rem;
+  margin: 0 auto;
+  padding: 1.75rem var(--edge) 3rem;
+}
+
+.skip-link {
+  position: absolute;
+  z-index: 10;
+  top: 0.5rem;
+  left: 0.5rem;
+  padding: 0.5rem 1rem;
+  background: var(--ink);
+  color: var(--ground);
+}
+
+.skip-link:not(:focus) {
+  transform: translateY(-200%);
+}
+
+.header {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem 1.5rem;
+  padding: 0 var(--edge);
+  background: var(--surface);
+  border-bottom: 1px solid var(--rule);
+}
+
+.brand {
+  display: flex;
+  align-items: center;
+  flex: none;
+  gap: 0.625rem;
+  color: var(--ink);
+  font: 600 1.25rem/1 var(--sign);
+  white-space: nowrap;
+  text-decoration: none;
+}
+
+.nav {
+  display: flex;
+  align-self: stretch;
+}
+
+.nav__link {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  min-height: 3.5rem;
+  padding: 0 0.875rem;
+  color: var(--ink-soft);
+  text-decoration: none;
+  border-block: 3px solid transparent;
+}
+
+.nav__link .icon {
+  display: none;
+}
+
+.nav__link:hover {
+  color: var(--ink);
+}
+
+.nav__link[aria-current] {
+  color: var(--ink);
+  font-weight: 600;
+  border-bottom-color: var(--agent);
+}
+
+.header__account {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  min-width: 0;
+  margin-left: auto;
+}
+
+.header__organization {
+  overflow: hidden;
+  color: var(--ink-soft);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.header__workspace {
+  flex: 0 1 auto;
+  width: auto;
+  min-width: 0;
+  max-width: 12rem;
+}
+
+@media (max-width: 47.99rem) {
+  :root {
+    --tabs: calc(3.75rem + env(safe-area-inset-bottom));
+  }
+
+  .header {
+    min-height: 3.25rem;
+  }
+
+  .header__workspace + .header__organization {
+    display: none;
+  }
+
+  /* The five sections move within reach of the thumb. */
+  .nav {
+    position: fixed;
+    z-index: 5;
+    inset: auto 0 0;
+    height: var(--tabs);
+    padding-bottom: env(safe-area-inset-bottom);
+    background: var(--surface);
+    border-top: 1px solid var(--rule);
+  }
+
+  .nav__link {
+    flex: 1 1 0;
+    flex-direction: column;
+    justify-content: center;
+    gap: 0.125rem;
+    min-height: 0;
+    padding: 0;
+    font-size: 0.75rem;
+    border-bottom: 0;
+  }
+
+  .nav__link .icon {
+    display: block;
+  }
+
+  .nav__link[aria-current] {
+    border-top-color: var(--agent);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation: none !important;
+    transition: none !important;
+    scroll-behavior: auto !important;
+  }
+}

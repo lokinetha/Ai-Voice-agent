@@ -11,6 +11,7 @@ Uses safe dummy environment values without exposing or logging real secrets.
 from __future__ import annotations
 
 import os
+import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -22,9 +23,14 @@ class TestSettings(unittest.TestCase):
     """Unit test suite for Settings configuration loader."""
 
     def test_load_env_file_resolves_project_root_env(self) -> None:
-        """Verify load_env_file successfully finds and loads the root .env file."""
-        loaded = load_env_file()
-        self.assertTrue(loaded)
+        """Verify load_env_file loads the root .env without overriding the environment."""
+        with tempfile.TemporaryDirectory() as root, patch.dict("os.environ", {"VF_SET": "env"}):
+            with patch("shared.config.settings.find_project_root", return_value=Path(root)):
+                self.assertFalse(load_env_file())
+                Path(root, ".env").write_text("VF_SET=file\nVF_NEW=file\n", encoding="utf-8")
+                self.assertTrue(load_env_file())
+            self.assertEqual(os.environ["VF_NEW"], "file")
+            self.assertEqual(os.environ["VF_SET"], "env")
 
     def test_settings_resolves_all_configuration_variables(self) -> None:
         """Verify resolution of required environment variables from Settings."""

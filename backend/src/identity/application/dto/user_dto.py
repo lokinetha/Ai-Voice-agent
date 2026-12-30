@@ -29,3 +29,12 @@ class TokenResponseDTO:
     token_type: str
     expires_in_seconds: int
     user: UserDTO
+
+
+@dataclass(frozen=True)
+class SignupDTO:
+    """Data Transfer Object representing a new organization's owner and first workspace."""
+
+    tokens: TokenResponseDTO
+    workspace_id: str
+    workspace_name: str

@@ -54,9 +54,11 @@ class SqlAlchemyProcessingJobRepository(ProcessingJobRepository):
         return self._to_aggregate(model)
 
     async def find_by_workspace(self, workspace_id: WorkspaceId) -> list[ProcessingJob]:
-        """Find all ProcessingJobs in target Workspace."""
-        stmt = select(ProcessingJobModel).where(
-            ProcessingJobModel.workspace_id == str(workspace_id.value)
+        """Find all ProcessingJobs in target Workspace, newest first."""
+        stmt = (
+            select(ProcessingJobModel)
+            .where(ProcessingJobModel.workspace_id == str(workspace_id.value))
+            .order_by(ProcessingJobModel.created_at.desc())
         )
         result = await self._session.execute(stmt)
         return [self._to_aggregate(m) for m in result.scalars().all()]

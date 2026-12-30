@@ -38,7 +38,7 @@ class PublishAgentHandler(CommandHandler[PublishAgentCommand, AgentDTO]):
         self._uow = unit_of_work
 
     async def handle(self, command: PublishAgentCommand) -> Result[AgentDTO]:
-        """Execute Agent publishing while enforcing domain invariants (Playbook & Prompt presence).
+        """Execute Agent publishing while enforcing domain invariants (Playbook & Prompt published).
 
         Args:
             command: PublishAgentCommand instance.
@@ -50,8 +50,7 @@ class PublishAgentHandler(CommandHandler[PublishAgentCommand, AgentDTO]):
         if agent is None:
             return Result.fail(Error("NOT_FOUND", f"Agent '{command.agent_id}' not found"))
 
-        # Domain Publishing Service validates invariants (Playbook ID, Prompt ID, status)
-        publish_res = self._publishing_service.validate_and_publish(agent)
+        publish_res = await self._publishing_service.validate_and_publish(agent)
         if publish_res.is_failure:
             return Result.fail(publish_res.error)
 

@@ -100,13 +100,13 @@ class Organization(AggregateRoot[OrganizationId]):
             workspace_id: Optional explicit WorkspaceId.
 
         Returns:
-            Result wrapping created Workspace on success, or LIMIT_EXCEEDED Error.
+            Result wrapping created Workspace on success, or PLAN_LIMIT_EXCEEDED Error.
         """
         # Aggregate Invariant check: workspace count <= plan.max_workspaces
         if len(self._workspaces) >= self._plan.max_workspaces:
             return Result.fail(
                 Error(
-                    "LIMIT_EXCEEDED",
+                    "PLAN_LIMIT_EXCEEDED",
                     f"Workspace limit reached for {self._plan.tier.value} plan "
                     f"(max {self._plan.max_workspaces})",
                 )

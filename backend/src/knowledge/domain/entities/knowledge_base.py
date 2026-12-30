@@ -145,3 +145,11 @@ class KnowledgeBase(AggregateRoot[KnowledgeBaseId]):
             )
         )
         return Result.ok(None)
+
+    def complete_reindex(self) -> Result[None]:
+        """Finish reindexing: ACTIVE, or DEGRADED while any document could not be processed."""
+        any_failed = any(d.status.is_failed for d in self._documents.values())
+        self._status = (
+            KnowledgeBaseStatus.degraded() if any_failed else KnowledgeBaseStatus.active()
+        )
+        return Result.ok(None)

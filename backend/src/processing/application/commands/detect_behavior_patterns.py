@@ -37,7 +37,11 @@ class DetectBehaviorPatternsHandler(CommandHandler[DetectBehaviorPatternsCommand
         if not command.messages:
             return Result.fail(Error("VALIDATION_ERROR", "Messages list cannot be empty"))
 
-        raw_msgs = [dict(m) for m in command.messages]
+        # Signals refer to their message by id, which callers may leave out.
+        raw_msgs = [
+            {**m, "id": m.get("id") or f"message-{number}"}
+            for number, m in enumerate(command.messages, start=1)
+        ]
         _, patterns = await self._analyzer.analyze_messages(raw_msgs, conversation_id=command.conversation_id)
         pat_dtos = tuple(ConversationAnalysisMapper.to_pattern_dto(p) for p in patterns)
 

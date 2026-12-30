@@ -1,0 +1,18 @@
+# Allow-list: nothing (secrets, models, recordings) enters the image unless it is named here.
+*
+!requirements.lock.txt
+!requirements.gpu.txt
+!pyproject.toml
+!docker
+!frontend
+!backend/alembic.ini
+!backend/migrations
+!backend/src
+**/.env*
+**/__pycache__
+**/*.pyc
+**/*.egg-info
+**/.*_cache
+frontend/tests
+frontend/node_modules
+frontend/package*.json

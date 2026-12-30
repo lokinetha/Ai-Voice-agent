@@ -59,9 +59,11 @@ class SqlAlchemyConversationAnalysisRepository(ConversationAnalysisRepository):
         return self._to_aggregate(model)
 
     async def find_by_workspace(self, workspace_id: WorkspaceId) -> list[ConversationAnalysis]:
-        """Find all ConversationAnalysis records in target Workspace."""
-        stmt = select(ConversationAnalysisModel).where(
-            ConversationAnalysisModel.workspace_id == str(workspace_id.value)
+        """Find all ConversationAnalysis records in target Workspace, newest first."""
+        stmt = (
+            select(ConversationAnalysisModel)
+            .where(ConversationAnalysisModel.workspace_id == str(workspace_id.value))
+            .order_by(ConversationAnalysisModel.created_at.desc())
         )
         result = await self._session.execute(stmt)
         return [self._to_aggregate(m) for m in result.scalars().all()]
@@ -97,6 +99,14 @@ class SqlAlchemyConversationAnalysisRepository(ConversationAnalysisRepository):
                     "summary": aggregate.result.summary,
                     "metadata": aggregate.result.metadata,
                 }
+            # Findings are only ever added.
+            stored = {s.id for s in existing.signals} | {p.id for p in existing.patterns}
+            existing.signals.extend(
+                self._to_signal_model(s) for s in aggregate.signals if s.id.value not in stored
+            )
+            existing.patterns.extend(
+                self._to_pattern_model(p) for p in aggregate.patterns if p.id.value not in stored
+            )
 
     async def delete(self, aggregate: ConversationAnalysis) -> None:
         """Delete ConversationAnalysis aggregate from persistence."""
@@ -128,37 +138,6 @@ class SqlAlchemyConversationAnalysisRepository(ConversationAnalysisRepository):
                 "metadata": aggregate.result.metadata,
             }
 
-        signal_models = [
-            BehavioralSignalModel(
-                id=str(s.id.value),
-                analysis_id=str(aggregate.id.value),
-                category=s.category.category.value,
-                signal_type=s.signal_type,
-                description=s.description,
-                confidence=s.confidence.value,
-                source_message_id=s.source_message_id,
-                evidence_text=s.evidence_text,
-                created_at=s.created_at.value,
-            )
-            for s in aggregate.signals
-        ]
-
-        pattern_models = [
-            ConversationPatternModel(
-                id=str(p.id.value),
-                analysis_id=str(aggregate.id.value),
-                pattern_name=p.pattern_name,
-                category=p.category.category.value,
-                description=p.description,
-                frequency=p.frequency,
-                confidence=p.confidence.value,
-                sample_signal_ids_json=list(p.sample_signal_ids),
-                conversation_references_json=list(p.conversation_references),
-                created_at=p.created_at.value,
-            )
-            for p in aggregate.patterns
-        ]
-
         return ConversationAnalysisModel(
             id=str(aggregate.id.value),
             workspace_id=str(aggregate.workspace_id.value),
@@ -168,8 +147,35 @@ class SqlAlchemyConversationAnalysisRepository(ConversationAnalysisRepository):
             result_json=res_json,
             version=aggregate.version,
             created_at=aggregate.created_at.value,
-            signals=signal_models,
-            patterns=pattern_models,
+            signals=[self._to_signal_model(s) for s in aggregate.signals],
+            patterns=[self._to_pattern_model(p) for p in aggregate.patterns],
+        )
+
+    @staticmethod
+    def _to_signal_model(signal: BehavioralSignal) -> BehavioralSignalModel:
+        return BehavioralSignalModel(
+            id=signal.id.value,
+            category=signal.category.category.value,
+            signal_type=signal.signal_type,
+            description=signal.description,
+            confidence=signal.confidence.value,
+            source_message_id=signal.source_message_id,
+            evidence_text=signal.evidence_text,
+            created_at=signal.created_at.value,
+        )
+
+    @staticmethod
+    def _to_pattern_model(pattern: ConversationPattern) -> ConversationPatternModel:
+        return ConversationPatternModel(
+            id=pattern.id.value,
+            pattern_name=pattern.pattern_name,
+            category=pattern.category.category.value,
+            description=pattern.description,
+            frequency=pattern.frequency,
+            confidence=pattern.confidence.value,
+            sample_signal_ids_json=list(pattern.sample_signal_ids),
+            conversation_references_json=list(pattern.conversation_references),
+            created_at=pattern.created_at.value,
         )
 
     @staticmethod

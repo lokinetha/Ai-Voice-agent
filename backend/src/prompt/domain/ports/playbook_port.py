@@ -28,6 +28,13 @@ class PlaybookStageData:
 
 
 @dataclass(frozen=True)
+class PlaybookTransitionData:
+    from_stage: str
+    to_stage: str
+    condition: str
+
+
+@dataclass(frozen=True)
 class PlaybookRuleData:
     name: str
     condition: str
@@ -66,8 +73,10 @@ class PlaybookDataDTO:
     tone: str
     formality: str
     pacing: str
+    persona_industry: str = ""
     goals: tuple[PlaybookGoalData, ...] = field(default_factory=tuple)
     stages: tuple[PlaybookStageData, ...] = field(default_factory=tuple)
+    transitions: tuple[PlaybookTransitionData, ...] = field(default_factory=tuple)
     rules: tuple[PlaybookRuleData, ...] = field(default_factory=tuple)
     objections: tuple[PlaybookObjectionData, ...] = field(default_factory=tuple)
     examples: tuple[PlaybookExampleData, ...] = field(default_factory=tuple)
@@ -87,6 +96,7 @@ class PlaybookQueryPort(ABC):
             version_number: Optional version number (defaults to latest published).
 
         Returns:
-            PlaybookDataDTO if found and published, else None.
+            PlaybookDataDTO of the published version, or None if there is no such version or
+            the Playbook is archived. Unpublished edits are never returned.
         """
         ...

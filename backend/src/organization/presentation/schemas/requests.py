@@ -4,21 +4,21 @@ Pydantic Request Schemas for Organization Presentation Layer.
 
 from __future__ import annotations
 
-from pydantic import BaseModel, EmailStr, Field
+from typing import Annotated
 
-
-class CreateOrganizationRequest(BaseModel):
-    """HTTP Request schema for creating a new Organization."""
-
-    name: str = Field(..., description="Organization name", examples=["Acme Telesales Inc."])
-    billing_email: EmailStr = Field(..., description="Primary billing email", examples=["billing@acme.com"])
-    tenant_id: str | None = Field(default=None, description="Optional tenant boundary ID")
+from pydantic import BaseModel, Field, StringConstraints
 
 
 class CreateWorkspaceRequest(BaseModel):
     """HTTP Request schema for creating a new Workspace within Organization."""
 
-    workspace_name: str = Field(..., description="Name for new workspace", examples=["Sales Outbound"])
+    # Control characters are refused because PostgreSQL cannot store NUL in text.
+    workspace_name: Annotated[
+        str,
+        StringConstraints(
+            strip_whitespace=True, min_length=1, max_length=255, pattern=r"^[^\x00-\x1f\x7f]+$"
+        ),
+    ] = Field(..., description="Name for new workspace", examples=["Sales Outbound"])
 
 
 class ChangePlanRequest(BaseModel):

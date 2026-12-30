@@ -8,6 +8,7 @@ timeline, and lifecycle of a customer-agent conversation.
 from __future__ import annotations
 
 from collections.abc import Sequence
+from dataclasses import replace
 
 from shared.kernel.aggregate_root import AggregateRoot
 from shared.kernel.result import Error, Result
@@ -49,6 +50,7 @@ from conversation.domain.value_objects.conversation_status import (
 from conversation.domain.value_objects.conversation_summary import (
     ConversationSummary,
 )
+from conversation.domain.value_objects.participant_role import ParticipantRole
 
 
 class Conversation(AggregateRoot[ConversationId]):
@@ -143,7 +145,8 @@ class Conversation(AggregateRoot[ConversationId]):
 
     @property
     def message_count(self) -> int:
-        return len(self._messages)
+        """Messages in the whole conversation; ``messages`` may hold only those loaded."""
+        return self._metrics.total_messages
 
     @property
     def participant_count(self) -> int:
@@ -154,6 +157,10 @@ class Conversation(AggregateRoot[ConversationId]):
     def get_participant(self, participant_id: EntityId) -> Participant | None:
         """Find a participant by ID."""
         return self._participants.get(participant_id)
+
+    def find_participant_by_role(self, role: ParticipantRole) -> Participant | None:
+        """Find the first active participant with the given role."""
+        return next((p for p in self._participants.values() if p.is_active and p.role == role), None)
 
     # ── Commands ──────────────────────────────────────────────────────────
 
@@ -223,7 +230,7 @@ class Conversation(AggregateRoot[ConversationId]):
 
         Enforces invariants:
         - Cannot add messages after conversation ends.
-        - Message participant must exist in conversation.
+        - Message participant must exist in conversation and speak in its own role.
 
         Args:
             message: Message entity to append.
@@ -234,9 +241,17 @@ class Conversation(AggregateRoot[ConversationId]):
         if self._status.is_ended:
             return Result.fail(Error("INVALID_STATE", "Cannot add message to ended conversation"))
 
-        if message.participant_id not in self._participants:
+        participant = self._participants.get(message.participant_id)
+        if participant is None:
             return Result.fail(
                 Error("INVARIANT_VIOLATION", f"Participant '{message.participant_id.value}' not found in conversation")
+            )
+        if participant.role != message.role:
+            return Result.fail(
+                Error(
+                    "INVARIANT_VIOLATION",
+                    f"Participant '{participant.name}' is {participant.role.value}, not {message.role.value}",
+                )
             )
 
         self._messages.append(message)
@@ -320,6 +335,8 @@ class Conversation(AggregateRoot[ConversationId]):
 
         self._status = ConversationStatus.ended()
         self._version += 1
+        elapsed = Timestamp.now().value - self.created_at.value
+        self._metrics = replace(self._metrics, duration_seconds=max(0.0, elapsed.total_seconds()))
         self._timeline.record("ENDED", reason or "Conversation ended")
         self._raise_event(
             ConversationEnded(

@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import tempfile
 import unittest
+from unittest.mock import AsyncMock
 
 from agent_runtime.application.dto.agent_runtime_dto import (
     AgentConfigDTO,
@@ -31,6 +32,7 @@ from agent_runtime.infrastructure.adapters.fake_knowledge_retrieval_adapter impo
 from agent_runtime.infrastructure.adapters.fake_published_prompt_reader_adapter import (
     FakePublishedPromptReaderAdapter,
 )
+from shared.kernel.result import Result
 from voice.application.commands.execute_voice_turn import (
     ExecuteVoiceTurnCommand,
     ExecuteVoiceTurnHandler,
@@ -54,16 +56,16 @@ class FailingSTTAdapter(STTPort):
     """Test double simulating STT transcription failure."""
 
     async def transcribe_audio_chunk(
-        self, chunk: AudioChunk, audio_format: AudioFormat
+        self, chunk: AudioChunk, audio_format: AudioFormat, language: str | None = None
     ) -> tuple[str, float]:
-        raise STTProviderError("STT audio corrupt or unsupported", code="INVALID_AUDIO")
+        raise STTProviderError("CUDA error in C:/models", code="TRANSCRIPTION_FAILED")
 
 
 class FailingTTSAdapter(TTSPort):
     """Test double simulating TTS synthesis failure."""
 
     async def synthesize_speech(
-        self, text: str, voice_id: str, audio_format: AudioFormat
+        self, text: str, voice_id: str, audio_format: AudioFormat, language: str | None = None
     ) -> bytes:
         raise TTSProviderError("TTS voice engine crashed", code="ENGINE_FAILURE")
 
@@ -185,6 +187,7 @@ class TestVoiceAgentPipeline(unittest.TestCase):
             result = await failing_pipeline.execute_voice_turn(turn_input)
             self.assertTrue(result.is_failure)
             self.assertEqual(result.error.code, "STT_FAILURE")
+            self.assertNotIn("C:/models", result.error.message)
             self.assertEqual(len(self.conv_adapter.messages), 0)
 
         asyncio.run(run())
@@ -208,7 +211,7 @@ class TestVoiceAgentPipeline(unittest.TestCase):
 
             result = await failing_pipeline.execute_voice_turn(turn_input)
             self.assertTrue(result.is_failure)
-            self.assertEqual(result.error.code, "AGENT_RUNTIME_FAILURE")
+            self.assertEqual(result.error.code, "AGENT_NOT_FOUND")
 
             # User transcript was ALREADY recorded before LLM failure!
             self.assertEqual(len(self.conv_adapter.messages), 1)
@@ -248,7 +251,11 @@ class TestVoiceAgentPipeline(unittest.TestCase):
 
     def test_execute_voice_turn_command_handler(self) -> None:
         async def run() -> None:
-            handler = ExecuteVoiceTurnHandler(pipeline=self.pipeline)
+            handler = ExecuteVoiceTurnHandler(
+                pipeline=self.pipeline,
+                conversations=AsyncMock(require_open=AsyncMock(return_value=Result.ok(None))),
+                unit_of_work=AsyncMock(),
+            )
             cmd = ExecuteVoiceTurnCommand(
                 workspace_id=self.workspace_id,
                 agent_id=self.agent_id,
@@ -258,6 +265,8 @@ class TestVoiceAgentPipeline(unittest.TestCase):
 
             result = await handler.handle(cmd)
             self.assertTrue(result.is_success)
+            self.assertEqual(result.value.transcript, "Command handler input")
+            self.assertEqual(result.value.conversation_id, self.conversation_id)
 
         asyncio.run(run())
 

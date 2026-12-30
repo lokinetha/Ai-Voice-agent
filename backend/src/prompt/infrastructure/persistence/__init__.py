@@ -9,6 +9,7 @@ from prompt.infrastructure.persistence.models import (
     PromptInstructionModel,
     PromptModel,
     PromptSectionModel,
+    PromptVersionModel,
 )
 from prompt.infrastructure.persistence.sqlalchemy_prompt_repository import (
     SqlAlchemyPromptRepository,
@@ -21,5 +22,6 @@ __all__ = [
     "PromptInstructionModel",
     "PromptModel",
     "PromptSectionModel",
+    "PromptVersionModel",
     "SqlAlchemyPromptRepository",
 ]

@@ -44,13 +44,19 @@ from conversation.application.queries.list_conversations import (
     ListConversationsHandler,
     ListConversationsQuery,
 )
+from conversation.application.queries.search_conversation import (
+    SearchConversationHandler,
+    SearchConversationQuery,
+)
 from conversation.domain.entities.conversation import Conversation
+from conversation.domain.entities.message import Message
 from conversation.domain.repositories.conversation_repository import (
     ConversationRepository,
 )
 from conversation.domain.services.conversation_lifecycle_service import (
     ConversationLifecycleService,
 )
+from conversation.domain.value_objects.conversation_status import ConversationStatus
 from shared.kernel.domain_event import DomainEvent
 from shared.kernel.specification import Specification
 from shared.kernel.unit_of_work import UnitOfWork
@@ -66,11 +72,32 @@ class InMemoryConversationRepository(ConversationRepository):
     async def get_by_id(self, id: ConversationId) -> Conversation | None:
         return self.store.get(str(id.value))
 
-    async def find_by_workspace(self, workspace_id: WorkspaceId) -> list[Conversation]:
-        return [c for c in self.store.values() if c.workspace_id == workspace_id]
+    async def get_for_update(self, id: ConversationId) -> Conversation | None:
+        return self.store.get(str(id.value))
 
-    async def find_by_agent(self, agent_id: AgentId) -> list[Conversation]:
-        return [c for c in self.store.values() if c.agent_id == agent_id]
+    async def list_messages(
+        self, id: ConversationId, after_sequence: int | None = None, limit: int = 100
+    ) -> list[Message]:
+        conv = self.store.get(str(id.value))
+        start = -1 if after_sequence is None else after_sequence
+        return [m for m in (conv.messages if conv else ()) if m.sequence_number > start][:limit]
+
+    async def search(
+        self,
+        workspace_id: WorkspaceId,
+        agent_id: AgentId | None = None,
+        status: ConversationStatus | None = None,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> list[Conversation]:
+        matches = [
+            c
+            for c in self.store.values()
+            if c.workspace_id == workspace_id
+            and agent_id in (None, c.agent_id)
+            and status in (None, c.status)
+        ]
+        return matches[offset : offset + limit]
 
     async def save(self, aggregate: Conversation) -> None:
         self.store[str(aggregate.id.value)] = aggregate
@@ -90,6 +117,7 @@ class DummyUnitOfWork(UnitOfWork):
 
     def __init__(self) -> None:
         self.committed = False
+        self.rolled_back = False
 
     async def __aenter__(self) -> Self:
         return self
@@ -106,7 +134,7 @@ class DummyUnitOfWork(UnitOfWork):
         self.committed = True
 
     async def rollback(self) -> None:
-        pass
+        self.rolled_back = True
 
     def collect_events(self) -> list[DomainEvent]:
         return []
@@ -170,6 +198,81 @@ class TestConversationHandlers(unittest.TestCase):
             )
             self.assertTrue(msgs_res.is_success)
             self.assertEqual(len(msgs_res.value), 1)
+
+        asyncio.run(run())
+
+    async def _start(self, workspace_id: str = "ws-1", agent_id: str = "agent-1") -> str:
+        result = await StartConversationHandler(self.repo, self.uow).handle(
+            StartConversationCommand(
+                workspace_id=workspace_id,
+                agent_id=agent_id,
+                channel="VOICE",
+                participant_name="John Doe",
+            )
+        )
+        return result.value.id
+
+    def test_add_message_resolves_participant_by_role(self) -> None:
+        async def run() -> None:
+            conv_id = await self._start()
+            handler = AddMessageHandler(self.repo, self.uow)
+            for role in ("CUSTOMER", "agent"):
+                result = await handler.handle(
+                    AddMessageCommand(conversation_id=conv_id, role=role, content=f"I am {role}")
+                )
+                (message,) = result.value.messages
+                participant = next(
+                    p for p in result.value.participants if p.id == message.participant_id
+                )
+                self.assertEqual(participant.role, role.upper())
+
+        asyncio.run(run())
+
+    def test_add_message_failures_are_reported_and_release_the_lock(self) -> None:
+        async def run() -> None:
+            conv_id = await self._start()
+            handler = AddMessageHandler(self.repo, self.uow)
+
+            async def fail(**changes: str) -> str:
+                values = {"conversation_id": conv_id, "role": "CUSTOMER", "content": "hi"}
+                self.uow.committed = self.uow.rolled_back = False
+                result = await handler.handle(AddMessageCommand(**(values | changes)))
+                self.assertFalse(self.uow.committed)
+                return result.error.code
+
+            self.assertEqual(await fail(role="SUPERVISOR"), "INVARIANT_VIOLATION")
+            self.assertTrue(self.uow.rolled_back)
+            self.assertEqual(await fail(role="nobody"), "VALIDATION_ERROR")
+            self.assertEqual(await fail(content="  "), "VALIDATION_ERROR")
+            self.assertEqual(await fail(conversation_id="missing"), "NOT_FOUND")
+            await EndConversationHandler(self.repo, self.lifecycle_svc, self.uow).handle(
+                EndConversationCommand(conversation_id=conv_id)
+            )
+            self.assertEqual(await fail(), "INVALID_STATE")
+
+        asyncio.run(run())
+
+    def test_search_filters_by_workspace_agent_and_status(self) -> None:
+        async def run() -> None:
+            active = await self._start(agent_id="agent-1")
+            ended = await self._start(agent_id="agent-2")
+            await self._start(workspace_id="ws-other", agent_id="agent-2")
+            await EndConversationHandler(self.repo, self.lifecycle_svc, self.uow).handle(
+                EndConversationCommand(conversation_id=ended)
+            )
+            handler = SearchConversationHandler(self.repo)
+
+            async def ids(**filters: str) -> list[str]:
+                query = SearchConversationQuery(workspace_id="ws-1", **filters)
+                return [c.id for c in (await handler.handle(query)).value]
+
+            self.assertEqual(await ids(status="ended"), [ended])
+            self.assertEqual(await ids(status="ACTIVE"), [active])
+            self.assertEqual(await ids(agent_id="agent-2"), [ended])
+            self.assertEqual(await ids(agent_id="agent-2", status="ACTIVE"), [])
+            for bad in ({}, {"status": "nonsense"}):
+                result = await handler.handle(SearchConversationQuery(workspace_id="ws-1", **bad))
+                self.assertEqual(result.error.code, "VALIDATION_ERROR")
 
         asyncio.run(run())
 

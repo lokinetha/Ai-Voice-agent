@@ -108,6 +108,17 @@ class ProcessingJob(AggregateRoot[EntityId]):
     def error_message(self) -> str:
         return self._error_message
 
+    def task(self, category: TaskCategory) -> ProcessingTask:
+        """Return the workflow task of a category.
+
+        Raises:
+            LookupError: If the workflow has no such task.
+        """
+        for task in self._tasks:
+            if task.task_type.category == category:
+                return task
+        raise LookupError(f"Task of category '{category.value}' not found in job")
+
     # ── Mutators ──────────────────────────────────────────────────────────
 
     def add_task(self, task: ProcessingTask) -> Result[None]:
@@ -144,14 +155,10 @@ class ProcessingJob(AggregateRoot[EntityId]):
         if not self._status.is_running:
             return Result.fail(Error("INVALID_STATE", "Job must be running to complete tasks"))
 
-        target_task = None
-        for t in self._tasks:
-            if t.task_type.category == category:
-                target_task = t
-                break
-
-        if target_task is None:
-            return Result.fail(Error("NOT_FOUND", f"Task of category '{category.value}' not found in job"))
+        try:
+            target_task = self.task(category)
+        except LookupError as err:
+            return Result.fail(Error("NOT_FOUND", str(err)))
 
         target_task.complete(result)
 
@@ -192,6 +199,9 @@ class ProcessingJob(AggregateRoot[EntityId]):
 
         self._status = ProcessingJobStatus.failed()
         self._error_message = error_message.strip()
+        for t in self._tasks:
+            if t.status.is_running:
+                t.fail(self._error_message)
         self._version += 1
 
         self._raise_event(

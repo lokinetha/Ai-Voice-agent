@@ -18,6 +18,10 @@ from processing.application.queries.list_processing_jobs import (
     ListProcessingJobsHandler,
     ListProcessingJobsQuery,
 )
+from processing.application.queries.search_knowledge import (
+    SearchKnowledgeHandler,
+    SearchKnowledgeQuery,
+)
 
 __all__ = [
     "GetBehaviorPatternsHandler",
@@ -28,4 +32,6 @@ __all__ = [
     "GetProcessingJobQuery",
     "ListProcessingJobsHandler",
     "ListProcessingJobsQuery",
+    "SearchKnowledgeHandler",
+    "SearchKnowledgeQuery",
 ]

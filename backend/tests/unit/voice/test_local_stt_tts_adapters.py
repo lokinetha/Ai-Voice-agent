@@ -9,7 +9,10 @@ from __future__ import annotations
 
 import asyncio
 import unittest
+from pathlib import Path
+from types import SimpleNamespace
 
+from voice.domain.services.wav import pcm_to_wav
 from voice.domain.value_objects.audio_chunk import AudioChunk
 from voice.domain.value_objects.audio_format import AudioFormat
 from voice.infrastructure.adapters.local_tts_adapter import (
@@ -23,31 +26,42 @@ from voice.infrastructure.adapters.local_whisper_stt_adapter import (
 
 
 class MockWhisperEngine:
-    """Mock engine simulating Whisper transcription without model downloads."""
+    """Mock engine simulating openai-whisper without model downloads."""
 
-    def __init__(self, text: str = "Hello from local Whisper", confidence: float = 0.96) -> None:
+    def __init__(self, text: str = "Hello from local Whisper", avg_logprob: float = -0.04) -> None:
         self.text = text
-        self.confidence = confidence
+        self.avg_logprob = avg_logprob
 
-    def transcribe_bytes(self, payload: bytes) -> dict[str, object]:
+    def transcribe(self, audio: object, task: str, language: str | None) -> dict[str, object]:
         return {
-            "text": self.text,
-            "confidence": self.confidence,
-            "language": "en",
-            "duration": 1.5,
+            "text": f" {self.text}",
+            "language": language or "en",
+            "segments": [{"avg_logprob": self.avg_logprob}],
         }
 
 
 class MockTTSEngine:
-    """Mock engine simulating TTS synthesis without hardware audio calls."""
+    """Mock engine simulating pyttsx3 without hardware audio calls."""
 
     def __init__(self, pcm_data: bytes = b"MOCK_AUDIO_SYNTHESIS") -> None:
         self.pcm_data = pcm_data
+        self.voice = ""
 
-    def synthesize_bytes(
-        self, text: str, voice_id: str, audio_format: AudioFormat
-    ) -> bytes:
-        return b"RIFF_MOCK_HEADER_" + self.pcm_data
+    def getProperty(self, name: str) -> list[SimpleNamespace]:  # noqa: N802 - pyttsx3 API
+        return [
+            SimpleNamespace(id="HKEY/David", name="David"),
+            SimpleNamespace(id="HKEY/Zira", name="Zira English_Female"),
+        ]
+
+    def setProperty(self, name: str, value: str) -> None:  # noqa: N802 - pyttsx3 API
+        self.voice = value
+
+    def save_to_file(self, text: str, path: str) -> None:
+        self.path = path
+
+    def runAndWait(self) -> None:  # noqa: N802 - pyttsx3 API
+        if self.pcm_data:
+            Path(self.path).write_bytes(pcm_to_wav(self.pcm_data))
 
 
 class TestLocalSTTAdapter(unittest.TestCase):
@@ -55,33 +69,34 @@ class TestLocalSTTAdapter(unittest.TestCase):
 
     def test_transcribe_audio_chunk_success(self) -> None:
         async def run() -> None:
-            mock_engine = MockWhisperEngine(text="Transcribed speech text", confidence=0.98)
+            mock_engine = MockWhisperEngine(text="Transcribed speech text", avg_logprob=-0.02)
             adapter = LocalWhisperSTTAdapter(
                 model_name="tiny",
                 model_engine=mock_engine,
             )
 
-            chunk = AudioChunk(payload=b"RIFF_PCM_HEADER_DATA_1234", sequence_number=1)
+            chunk = AudioChunk(payload=bytes(3200), sequence_number=1)
             fmt = AudioFormat(sample_rate=16000)
 
             text, confidence = await adapter.transcribe_audio_chunk(chunk, fmt)
             self.assertEqual(text, "Transcribed speech text")
-            self.assertEqual(confidence, 0.98)
+            self.assertAlmostEqual(confidence, 0.98)
 
         asyncio.run(run())
 
     def test_transcribe_detailed_metadata(self) -> None:
         async def run() -> None:
-            mock_engine = MockWhisperEngine(text="Detailed transcript test", confidence=0.92)
+            mock_engine = MockWhisperEngine(text="Detailed transcript test", avg_logprob=-0.08)
             adapter = LocalWhisperSTTAdapter(model_engine=mock_engine)
 
-            chunk = AudioChunk(payload=b"RIFF_PCM_HEADER_DATA_5678", sequence_number=1)
+            chunk = AudioChunk(payload=bytes(3200), sequence_number=1)
             fmt = AudioFormat(sample_rate=16000)
 
             res = await adapter.transcribe_detailed(chunk, fmt)
             self.assertEqual(res.text, "Detailed transcript test")
-            self.assertEqual(res.confidence, 0.92)
-            self.assertEqual(res.language, "en")
+            self.assertAlmostEqual(res.confidence, 0.92)
+            self.assertEqual(res.language, "en-IN")
+            self.assertGreater(res.duration_seconds, 0.0)
             self.assertGreaterEqual(res.latency_ms, 0.0)
 
         asyncio.run(run())
@@ -121,12 +136,13 @@ class TestLocalTTSAdapter(unittest.TestCase):
 
             self.assertTrue(len(audio_bytes) > 0)
             self.assertIn(b"AUDIO_DATA_PAYLOAD", audio_bytes)
+            self.assertEqual(mock_engine.voice, "HKEY/Zira")
 
         asyncio.run(run())
 
     def test_synthesize_detailed_metadata(self) -> None:
         async def run() -> None:
-            mock_engine = MockTTSEngine(pcm_data=b"DETAILED_AUDIO")
+            mock_engine = MockTTSEngine(pcm_data=b"DETAILED_AUDIO" * 1000)
             adapter = LocalTTSAdapter(tts_engine=mock_engine)
 
             fmt = AudioFormat(sample_rate=16000)
@@ -140,6 +156,14 @@ class TestLocalTTSAdapter(unittest.TestCase):
             self.assertEqual(res.audio_format.sample_rate, 16000)
             self.assertGreater(res.duration_seconds, 0.0)
             self.assertGreaterEqual(res.latency_ms, 0.0)
+
+        asyncio.run(run())
+
+    def test_engine_without_output_failure(self) -> None:
+        async def run() -> None:
+            adapter = LocalTTSAdapter(tts_engine=MockTTSEngine(pcm_data=b""))
+            with self.assertRaises(TTSProviderError):
+                await adapter.synthesize_speech("Hello", "default", AudioFormat())
 
         asyncio.run(run())
 

@@ -13,6 +13,7 @@ from shared.kernel.value_objects import AgentId
 
 from agent.application.dto.agent_dto import AgentDTO
 from agent.application.mappers.agent_mapper import AgentMapper
+from agent.domain.ports.agent_quota_port import AgentQuotaPort
 from agent.domain.repositories.agent_repository import AgentRepository
 
 
@@ -30,9 +31,11 @@ class CloneAgentHandler(CommandHandler[CloneAgentCommand, AgentDTO]):
     def __init__(
         self,
         agent_repository: AgentRepository,
+        quota: AgentQuotaPort,
         unit_of_work: UnitOfWork,
     ) -> None:
         self._agent_repo = agent_repository
+        self._quota = quota
         self._uow = unit_of_work
 
     async def handle(self, command: CloneAgentCommand) -> Result[AgentDTO]:
@@ -43,6 +46,10 @@ class CloneAgentHandler(CommandHandler[CloneAgentCommand, AgentDTO]):
         source_agent = await self._agent_repo.get_by_id(AgentId(command.source_agent_id))
         if source_agent is None:
             return Result.fail(Error("NOT_FOUND", f"Source Agent '{command.source_agent_id}' not found"))
+
+        quota = await self._quota.reserve(source_agent.workspace_id)
+        if quota.is_failure:
+            return Result.fail(quota.error)
 
         # Check unique name invariant within workspace
         existing = await self._agent_repo.get_by_workspace_and_name(

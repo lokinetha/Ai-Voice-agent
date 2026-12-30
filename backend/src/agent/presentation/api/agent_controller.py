@@ -7,8 +7,15 @@ and translates Result outputs into HTTP responses. Zero business logic.
 
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends, HTTPException, status
-from shared.kernel.result import Error
+from fastapi import APIRouter, Depends, status
+from shared.presentation.http import (
+    AccessControl,
+    Resource,
+    get_access,
+    http_error,
+    inject,
+    to_http_exception,
+)
 
 from agent.application.commands.archive_agent import (
     ArchiveAgentCommand,
@@ -54,25 +61,8 @@ from agent.presentation.schemas.responses import (
 router = APIRouter(prefix="/agents", tags=["Agent Management"])
 
 
-def _to_http_exception(error: Error) -> HTTPException:
-    """Map domain Error to FastAPI HTTPException."""
-    status_map = {
-        "VALIDATION_ERROR": status.HTTP_400_BAD_REQUEST,
-        "UNAUTHORIZED": status.HTTP_401_UNAUTHORIZED,
-        "FORBIDDEN": status.HTTP_403_FORBIDDEN,
-        "NOT_FOUND": status.HTTP_404_NOT_FOUND,
-        "CONFLICT": status.HTTP_409_CONFLICT,
-        "PRECONDITION_FAILED": status.HTTP_412_PRECONDITION_FAILED,
-        "INVALID_STATE": status.HTTP_422_UNPROCESSABLE_ENTITY,
-    }
-    http_status = status_map.get(error.code, status.HTTP_500_INTERNAL_SERVER_ERROR)
-    return HTTPException(
-        status_code=http_status,
-        detail={"code": error.code, "message": error.message, "details": error.details},
-    )
-
-
-def _to_agent_response(dto: AgentDTO) -> AgentResponse:
+def to_agent_response(dto: AgentDTO) -> AgentResponse:
+    """Map the application DTO to the HTTP response."""
     return AgentResponse(
         id=dto.id,
         workspace_id=dto.workspace_id,
@@ -141,19 +131,22 @@ def _to_agent_response(dto: AgentDTO) -> AgentResponse:
 )
 async def create_agent(
     request: CreateAgentRequest,
-    handler: CreateAgentHandler = Depends(),
+    handler: CreateAgentHandler = Depends(inject(CreateAgentHandler)),
+    access: AccessControl = Depends(get_access),
 ) -> AgentResponse:
     """Endpoint dispatching CreateAgentCommand."""
+    await access.require_workspace(request.workspace_id)
     command = CreateAgentCommand(
         workspace_id=request.workspace_id,
         name=request.name,
         agent_type=request.agent_type,
+        language=request.language,
     )
     result = await handler.handle(command)
     if result.is_failure:
-        raise _to_http_exception(result.error)
+        raise to_http_exception(result.error)
 
-    return _to_agent_response(result.value)
+    return to_agent_response(result.value)
 
 
 @router.get(
@@ -164,15 +157,17 @@ async def create_agent(
 )
 async def get_agent(
     agent_id: str,
-    handler: GetAgentHandler = Depends(),
+    handler: GetAgentHandler = Depends(inject(GetAgentHandler)),
+    access: AccessControl = Depends(get_access),
 ) -> AgentResponse:
     """Endpoint dispatching GetAgentQuery."""
+    await access.require(Resource.AGENT, agent_id)
     query = GetAgentQuery(agent_id=agent_id)
     result = await handler.handle(query)
     if result.is_failure:
-        raise _to_http_exception(result.error)
+        raise to_http_exception(result.error)
 
-    return _to_agent_response(result.value)
+    return to_agent_response(result.value)
 
 
 @router.patch(
@@ -184,9 +179,19 @@ async def get_agent(
 async def update_agent(
     agent_id: str,
     request: UpdateAgentRequest,
-    handler: UpdateAgentHandler = Depends(),
+    handler: UpdateAgentHandler = Depends(inject(UpdateAgentHandler)),
+    access: AccessControl = Depends(get_access),
 ) -> AgentResponse:
     """Endpoint dispatching UpdateAgentCommand."""
+    workspace_id = await access.require(Resource.AGENT, agent_id)
+    for resource, resource_id in (
+        (Resource.PLAYBOOK, request.playbook_id),
+        (Resource.PROMPT, request.prompt_id),
+    ):
+        if resource_id is None:
+            continue
+        if await access.require(resource, resource_id) != workspace_id:
+            raise http_error("NOT_FOUND", f"'{resource_id}' not found in the agent's workspace")
     command = UpdateAgentCommand(
         agent_id=agent_id,
         name=request.name,
@@ -201,9 +206,9 @@ async def update_agent(
     )
     result = await handler.handle(command)
     if result.is_failure:
-        raise _to_http_exception(result.error)
+        raise to_http_exception(result.error)
 
-    return _to_agent_response(result.value)
+    return to_agent_response(result.value)
 
 
 @router.post(
@@ -214,15 +219,17 @@ async def update_agent(
 )
 async def publish_agent(
     agent_id: str,
-    handler: PublishAgentHandler = Depends(),
+    handler: PublishAgentHandler = Depends(inject(PublishAgentHandler)),
+    access: AccessControl = Depends(get_access),
 ) -> AgentResponse:
     """Endpoint dispatching PublishAgentCommand."""
+    await access.require(Resource.AGENT, agent_id)
     command = PublishAgentCommand(agent_id=agent_id)
     result = await handler.handle(command)
     if result.is_failure:
-        raise _to_http_exception(result.error)
+        raise to_http_exception(result.error)
 
-    return _to_agent_response(result.value)
+    return to_agent_response(result.value)
 
 
 @router.post(
@@ -233,15 +240,17 @@ async def publish_agent(
 )
 async def archive_agent(
     agent_id: str,
-    handler: ArchiveAgentHandler = Depends(),
+    handler: ArchiveAgentHandler = Depends(inject(ArchiveAgentHandler)),
+    access: AccessControl = Depends(get_access),
 ) -> AgentResponse:
     """Endpoint dispatching ArchiveAgentCommand."""
+    await access.require(Resource.AGENT, agent_id)
     command = ArchiveAgentCommand(agent_id=agent_id)
     result = await handler.handle(command)
     if result.is_failure:
-        raise _to_http_exception(result.error)
+        raise to_http_exception(result.error)
 
-    return _to_agent_response(result.value)
+    return to_agent_response(result.value)
 
 
 @router.post(
@@ -253,18 +262,20 @@ async def archive_agent(
 async def clone_agent(
     agent_id: str,
     request: CloneAgentRequest,
-    handler: CloneAgentHandler = Depends(),
+    handler: CloneAgentHandler = Depends(inject(CloneAgentHandler)),
+    access: AccessControl = Depends(get_access),
 ) -> AgentResponse:
     """Endpoint dispatching CloneAgentCommand."""
+    await access.require(Resource.AGENT, agent_id)
     command = CloneAgentCommand(
         source_agent_id=agent_id,
         new_name=request.new_name,
     )
     result = await handler.handle(command)
     if result.is_failure:
-        raise _to_http_exception(result.error)
+        raise to_http_exception(result.error)
 
-    return _to_agent_response(result.value)
+    return to_agent_response(result.value)
 
 
 @router.get(
@@ -275,12 +286,14 @@ async def clone_agent(
 )
 async def list_agents(
     workspace_id: str,
-    handler: ListAgentsHandler = Depends(),
+    handler: ListAgentsHandler = Depends(inject(ListAgentsHandler)),
+    access: AccessControl = Depends(get_access),
 ) -> list[AgentResponse]:
     """Endpoint dispatching ListAgentsQuery."""
+    await access.require_workspace(workspace_id)
     query = ListAgentsQuery(workspace_id=workspace_id)
     result = await handler.handle(query)
     if result.is_failure:
-        raise _to_http_exception(result.error)
+        raise to_http_exception(result.error)
 
-    return [_to_agent_response(a) for a in result.value]
+    return [to_agent_response(a) for a in result.value]

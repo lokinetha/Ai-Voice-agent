@@ -49,6 +49,9 @@ from prompt.domain.services.prompt_validation_service import (
 from prompt.infrastructure.adapters.playbook_adapter import (
     PlaybookRepositoryAdapter,
 )
+from prompt.infrastructure.adapters.sql_prompt_usage_adapter import (
+    SqlPromptUsageAdapter,
+)
 from prompt.infrastructure.persistence.sqlalchemy_prompt_repository import (
     SqlAlchemyPromptRepository,
 )
@@ -57,16 +60,17 @@ from prompt.infrastructure.persistence.sqlalchemy_prompt_repository import (
 class PromptContainer:
     """Dependency Container for Prompt Context services and handlers."""
 
-    def __init__(self, session: AsyncSession) -> None:
+    def __init__(self, session: AsyncSession, unit_of_work: UnitOfWork | None = None) -> None:
         self._session = session
         self._prompt_repository: PromptRepository = SqlAlchemyPromptRepository(session)
         self._playbook_repository = SqlAlchemyPlaybookRepository(session)
         self._playbook_port: PlaybookQueryPort = PlaybookRepositoryAdapter(
             self._playbook_repository
         )
+        self._prompt_usage = SqlPromptUsageAdapter(session)
         self._compilation_service = PromptCompilationService()
         self._validation_service = PromptValidationService()
-        self._uow: UnitOfWork = SqlAlchemyUnitOfWork(session)
+        self._uow: UnitOfWork = unit_of_work or SqlAlchemyUnitOfWork(session)
 
     @property
     def prompt_repository(self) -> PromptRepository:
@@ -118,6 +122,7 @@ class PromptContainer:
     def get_archive_prompt_handler(self) -> ArchivePromptHandler:
         return ArchivePromptHandler(
             prompt_repository=self._prompt_repository,
+            prompt_usage=self._prompt_usage,
             unit_of_work=self._uow,
         )
 

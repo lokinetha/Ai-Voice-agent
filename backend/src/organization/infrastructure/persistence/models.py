@@ -46,7 +46,11 @@ class OrganizationModel(OrgBase):
 
     # Relationship to Workspace children
     workspaces: Mapped[list[WorkspaceModel]] = relationship(
-        "WorkspaceModel", back_populates="organization", cascade="all, delete-orphan", lazy="selectin"
+        "WorkspaceModel",
+        back_populates="organization",
+        cascade="all, delete-orphan",
+        lazy="selectin",
+        order_by="WorkspaceModel.created_at",
     )
 
 

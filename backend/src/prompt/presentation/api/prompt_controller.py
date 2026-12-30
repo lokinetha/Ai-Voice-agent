@@ -7,8 +7,17 @@ and translates Result outputs into HTTP responses. Zero business logic.
 
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends, HTTPException, status
-from shared.kernel.result import Error
+from typing import Annotated
+
+from fastapi import APIRouter, Depends, Path, status
+from shared.presentation.http import (
+    AccessControl,
+    Resource,
+    get_access,
+    http_error,
+    inject,
+    to_http_exception,
+)
 
 from prompt.application.commands.archive_prompt import (
     ArchivePromptCommand,
@@ -66,24 +75,6 @@ from prompt.presentation.schemas.responses import (
 )
 
 router = APIRouter(prefix="/prompts", tags=["Prompt Management"])
-
-
-def _to_http_exception(error: Error) -> HTTPException:
-    """Map domain Error to FastAPI HTTPException."""
-    status_map = {
-        "VALIDATION_ERROR": status.HTTP_400_BAD_REQUEST,
-        "UNAUTHORIZED": status.HTTP_401_UNAUTHORIZED,
-        "FORBIDDEN": status.HTTP_403_FORBIDDEN,
-        "NOT_FOUND": status.HTTP_404_NOT_FOUND,
-        "CONFLICT": status.HTTP_409_CONFLICT,
-        "INVALID_STATE": status.HTTP_422_UNPROCESSABLE_ENTITY,
-        "INVARIANT_VIOLATION": status.HTTP_422_UNPROCESSABLE_ENTITY,
-    }
-    http_status = status_map.get(error.code, status.HTTP_500_INTERNAL_SERVER_ERROR)
-    return HTTPException(
-        status_code=http_status,
-        detail={"code": error.code, "message": error.message, "details": error.details},
-    )
 
 
 def _to_prompt_response(dto: PromptDTO) -> PromptResponse:
@@ -167,9 +158,11 @@ def _to_prompt_response(dto: PromptDTO) -> PromptResponse:
 )
 async def create_prompt(
     request: CreatePromptRequest,
-    handler: CreatePromptHandler = Depends(),
+    handler: CreatePromptHandler = Depends(inject(CreatePromptHandler)),
+    access: AccessControl = Depends(get_access),
 ) -> PromptResponse:
     """Endpoint dispatching CreatePromptCommand."""
+    await access.require_workspace(request.workspace_id)
     command = CreatePromptCommand(
         workspace_id=request.workspace_id,
         name=request.name,
@@ -177,7 +170,7 @@ async def create_prompt(
     )
     result = await handler.handle(command)
     if result.is_failure:
-        raise _to_http_exception(result.error)
+        raise to_http_exception(result.error)
     return _to_prompt_response(result.value)
 
 
@@ -190,9 +183,13 @@ async def create_prompt(
 async def compile_prompt(
     prompt_id: str,
     request: CompilePromptRequest,
-    handler: CompilePromptHandler = Depends(),
+    handler: CompilePromptHandler = Depends(inject(CompilePromptHandler)),
+    access: AccessControl = Depends(get_access),
 ) -> PromptResponse:
     """Endpoint dispatching CompilePromptCommand."""
+    workspace_id = await access.require(Resource.PROMPT, prompt_id)
+    if await access.require(Resource.PLAYBOOK, request.playbook_id) != workspace_id:
+        raise http_error("NOT_FOUND", f"Playbook '{request.playbook_id}' not found in workspace")
     command = CompilePromptCommand(
         prompt_id=prompt_id,
         playbook_id=request.playbook_id,
@@ -200,7 +197,7 @@ async def compile_prompt(
     )
     result = await handler.handle(command)
     if result.is_failure:
-        raise _to_http_exception(result.error)
+        raise to_http_exception(result.error)
     return _to_prompt_response(result.value)
 
 
@@ -212,13 +209,15 @@ async def compile_prompt(
 )
 async def get_prompt(
     prompt_id: str,
-    handler: GetPromptHandler = Depends(),
+    handler: GetPromptHandler = Depends(inject(GetPromptHandler)),
+    access: AccessControl = Depends(get_access),
 ) -> PromptResponse:
     """Endpoint dispatching GetPromptQuery."""
+    await access.require(Resource.PROMPT, prompt_id)
     query = GetPromptQuery(prompt_id=prompt_id)
     result = await handler.handle(query)
     if result.is_failure:
-        raise _to_http_exception(result.error)
+        raise to_http_exception(result.error)
     return _to_prompt_response(result.value)
 
 
@@ -231,9 +230,11 @@ async def get_prompt(
 async def update_prompt(
     prompt_id: str,
     request: UpdatePromptRequest,
-    handler: UpdatePromptHandler = Depends(),
+    handler: UpdatePromptHandler = Depends(inject(UpdatePromptHandler)),
+    access: AccessControl = Depends(get_access),
 ) -> PromptResponse:
     """Endpoint dispatching UpdatePromptCommand."""
+    await access.require(Resource.PROMPT, prompt_id)
     command = UpdatePromptCommand(
         prompt_id=prompt_id,
         name=request.name,
@@ -241,7 +242,7 @@ async def update_prompt(
     )
     result = await handler.handle(command)
     if result.is_failure:
-        raise _to_http_exception(result.error)
+        raise to_http_exception(result.error)
     return _to_prompt_response(result.value)
 
 
@@ -253,10 +254,12 @@ async def update_prompt(
 )
 async def publish_prompt(
     prompt_id: str,
-    request: PublishPromptRequest,
-    handler: PublishPromptHandler = Depends(),
+    request: PublishPromptRequest = PublishPromptRequest(),
+    handler: PublishPromptHandler = Depends(inject(PublishPromptHandler)),
+    access: AccessControl = Depends(get_access),
 ) -> PromptResponse:
     """Endpoint dispatching PublishPromptCommand."""
+    await access.require(Resource.PROMPT, prompt_id)
     command = PublishPromptCommand(
         prompt_id=prompt_id,
         label=request.label,
@@ -264,7 +267,7 @@ async def publish_prompt(
     )
     result = await handler.handle(command)
     if result.is_failure:
-        raise _to_http_exception(result.error)
+        raise to_http_exception(result.error)
     return _to_prompt_response(result.value)
 
 
@@ -276,17 +279,19 @@ async def publish_prompt(
 )
 async def archive_prompt(
     prompt_id: str,
-    request: ArchivePromptRequest,
-    handler: ArchivePromptHandler = Depends(),
+    request: ArchivePromptRequest = ArchivePromptRequest(),
+    handler: ArchivePromptHandler = Depends(inject(ArchivePromptHandler)),
+    access: AccessControl = Depends(get_access),
 ) -> PromptResponse:
     """Endpoint dispatching ArchivePromptCommand."""
+    await access.require(Resource.PROMPT, prompt_id)
     command = ArchivePromptCommand(
         prompt_id=prompt_id,
         reason=request.reason,
     )
     result = await handler.handle(command)
     if result.is_failure:
-        raise _to_http_exception(result.error)
+        raise to_http_exception(result.error)
     return _to_prompt_response(result.value)
 
 
@@ -298,10 +303,12 @@ async def archive_prompt(
 )
 async def create_prompt_version(
     prompt_id: str,
-    request: CreatePromptVersionRequest,
-    handler: CreatePromptVersionHandler = Depends(),
+    request: CreatePromptVersionRequest = CreatePromptVersionRequest(),
+    handler: CreatePromptVersionHandler = Depends(inject(CreatePromptVersionHandler)),
+    access: AccessControl = Depends(get_access),
 ) -> PromptResponse:
     """Endpoint dispatching CreatePromptVersionCommand."""
+    await access.require(Resource.PROMPT, prompt_id)
     command = CreatePromptVersionCommand(
         prompt_id=prompt_id,
         label=request.label,
@@ -309,7 +316,7 @@ async def create_prompt_version(
     )
     result = await handler.handle(command)
     if result.is_failure:
-        raise _to_http_exception(result.error)
+        raise to_http_exception(result.error)
     return _to_prompt_response(result.value)
 
 
@@ -321,17 +328,19 @@ async def create_prompt_version(
 )
 async def get_prompt_version(
     prompt_id: str,
-    version_number: int,
-    handler: GetPromptVersionHandler = Depends(),
+    version_number: Annotated[int, Path(ge=1, le=2**31 - 1)],
+    handler: GetPromptVersionHandler = Depends(inject(GetPromptVersionHandler)),
+    access: AccessControl = Depends(get_access),
 ) -> PromptResponse:
     """Endpoint dispatching GetPromptVersionQuery."""
+    await access.require(Resource.PROMPT, prompt_id)
     query = GetPromptVersionQuery(
         prompt_id=prompt_id,
         version_number=version_number,
     )
     result = await handler.handle(query)
     if result.is_failure:
-        raise _to_http_exception(result.error)
+        raise to_http_exception(result.error)
     return _to_prompt_response(result.value)
 
 
@@ -343,11 +352,13 @@ async def get_prompt_version(
 )
 async def list_prompts(
     workspace_id: str,
-    handler: ListPromptsHandler = Depends(),
+    handler: ListPromptsHandler = Depends(inject(ListPromptsHandler)),
+    access: AccessControl = Depends(get_access),
 ) -> list[PromptResponse]:
     """Endpoint dispatching ListPromptsQuery."""
+    await access.require_workspace(workspace_id)
     query = ListPromptsQuery(workspace_id=workspace_id)
     result = await handler.handle(query)
     if result.is_failure:
-        raise _to_http_exception(result.error)
+        raise to_http_exception(result.error)
     return [_to_prompt_response(p) for p in result.value]

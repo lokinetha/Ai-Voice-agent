@@ -13,6 +13,7 @@ Rule enforced:
 from __future__ import annotations
 
 from collections.abc import Sequence
+from dataclasses import replace
 
 from shared.kernel.aggregate_root import AggregateRoot
 from shared.kernel.result import Error, Result
@@ -144,6 +145,7 @@ class VoiceSession(AggregateRoot[EntityId]):
             return Result.fail(Error("INVALID_STATE", f"Cannot start session in status {self._status.value.value}"))
 
         self._status = VoiceSessionStatus.active()
+        self._version += 1
         self._raise_event(
             VoiceSessionStarted(
                 session_id=str(self.id.value),
@@ -160,6 +162,7 @@ class VoiceSession(AggregateRoot[EntityId]):
             return Result.fail(Error("INVALID_STATE", "Only active sessions can be paused"))
 
         self._status = VoiceSessionStatus.paused()
+        self._version += 1
         self._raise_event(VoiceSessionPaused(session_id=str(self.id.value)))
         return Result.ok(None)
 
@@ -169,6 +172,7 @@ class VoiceSession(AggregateRoot[EntityId]):
             return Result.fail(Error("INVALID_STATE", "Only paused sessions can be resumed"))
 
         self._status = VoiceSessionStatus.active()
+        self._version += 1
         return Result.ok(None)
 
     def end(self, reason: str = "User hangup") -> Result[None]:
@@ -177,14 +181,9 @@ class VoiceSession(AggregateRoot[EntityId]):
             return Result.fail(Error("INVALID_STATE", "Session is already terminal"))
 
         self._status = VoiceSessionStatus.ended()
+        self._version += 1
         for s in self._streams:
             s.close()
-
-        self._metrics = VoiceSessionMetrics(
-            total_turns=len(self._turns),
-            audio_duration_seconds=self._metrics.audio_duration_seconds,
-            average_latency_ms=self._metrics.average_latency_ms,
-        )
 
         self._raise_event(
             VoiceSessionEnded(
@@ -202,6 +201,7 @@ class VoiceSession(AggregateRoot[EntityId]):
 
         self._status = VoiceSessionStatus.failed()
         self._error_message = error_message.strip()
+        self._version += 1
         for s in self._streams:
             s.close()
         return Result.ok(None)
@@ -212,6 +212,7 @@ class VoiceSession(AggregateRoot[EntityId]):
             return Result.fail(Error("INVALID_STATE", "Cannot add participants to terminal session"))
 
         self._participants.append(participant)
+        self._version += 1
         return Result.ok(None)
 
     def add_stream(self, stream: AudioStream) -> Result[None]:
@@ -220,6 +221,7 @@ class VoiceSession(AggregateRoot[EntityId]):
             return Result.fail(Error("INVALID_STATE", "Cannot add streams to terminal session"))
 
         self._streams.append(stream)
+        self._version += 1
         return Result.ok(None)
 
     def start_turn(self, speaker_role: str) -> Result[VoiceTurn]:
@@ -228,12 +230,19 @@ class VoiceSession(AggregateRoot[EntityId]):
             return Result.fail(Error("INVALID_STATE", "Session must be active to start turns"))
 
         turn_num = len(self._turns) + 1
+        self._metrics = replace(self._metrics, total_turns=turn_num)
         turn = VoiceTurn(
             id=EntityId(),
             speaker_role=speaker_role,
             turn_number=turn_num,
         )
+        if turn.speaker_role == "AGENT":
+            # The agent answers when the customer has finished speaking.
+            for earlier in self._turns:
+                if earlier.speaker_role == "USER":
+                    earlier.complete()
         self._turns.append(turn)
+        self._version += 1
 
         self._raise_event(
             VoiceTurnStarted(
@@ -253,6 +262,7 @@ class VoiceSession(AggregateRoot[EntityId]):
             return Result.fail(Error("NOT_FOUND", f"Turn '{turn_id}' not found"))
 
         turn.set_transcript(transcript, SpeechConfidence(confidence))
+        self._version += 1
         self._raise_event(
             SpeechTranscribed(
                 session_id=str(self.id.value),
@@ -270,6 +280,7 @@ class VoiceSession(AggregateRoot[EntityId]):
             return Result.fail(Error("NOT_FOUND", f"Turn '{turn_id}' not found"))
 
         turn.set_agent_response(response_text)
+        self._version += 1
         self._raise_event(
             AgentResponseGenerated(
                 session_id=str(self.id.value),
@@ -287,6 +298,7 @@ class VoiceSession(AggregateRoot[EntityId]):
 
         turn.mark_synthesized()
         turn.complete()
+        self._version += 1
         self._raise_event(
             SpeechSynthesized(
                 session_id=str(self.id.value),
@@ -295,6 +307,20 @@ class VoiceSession(AggregateRoot[EntityId]):
             )
         )
         return Result.ok(None)
+
+    def record_measurements(
+        self,
+        *,
+        latency_ms: float | None = None,
+        stt_ms: float | None = None,
+        tts_ms: float | None = None,
+        audio_seconds: float = 0.0,
+    ) -> None:
+        """Include measurements of one turn in the session's metrics."""
+        self._metrics = self._metrics.measured(
+            latency_ms=latency_ms, stt_ms=stt_ms, tts_ms=tts_ms, audio_seconds=audio_seconds
+        )
+        self._version += 1
 
     def _find_turn(self, turn_id: str) -> VoiceTurn | None:
         for t in self._turns:

@@ -7,39 +7,30 @@ external cloud API keys or paid vendor dependencies.
 
 from __future__ import annotations
 
-import io
+import asyncio
 import os
 import tempfile
+import threading
 import time
+from dataclasses import dataclass, replace
+from pathlib import Path
 from typing import Any
 
-from voice.domain.ports.tts_port import TTSPort
+from voice.domain.ports.tts_port import TTSPort, TTSProviderError
+from voice.domain.services.wav import wav_duration_seconds
 from voice.domain.value_objects.audio_format import AudioFormat
 
-
-class TTSProviderError(Exception):
-    """Controlled exception for Text-to-Speech provider errors."""
-
-    def __init__(self, message: str, code: str = "TTS_PROVIDER_ERROR") -> None:
-        super().__init__(message)
-        self.code = code
-        self.message = message
+__all__ = ["LocalTTSAdapter", "LocalTTSSynthesisResult", "TTSProviderError"]
 
 
+@dataclass(frozen=True)
 class LocalTTSSynthesisResult:
     """Detailed provider-independent TTS synthesis metadata result."""
 
-    def __init__(
-        self,
-        audio_bytes: bytes,
-        audio_format: AudioFormat,
-        duration_seconds: float = 0.0,
-        latency_ms: float = 0.0,
-    ) -> None:
-        self.audio_bytes = audio_bytes
-        self.audio_format = audio_format
-        self.duration_seconds = duration_seconds
-        self.latency_ms = latency_ms
+    audio_bytes: bytes
+    audio_format: AudioFormat
+    duration_seconds: float = 0.0
+    latency_ms: float = 0.0
 
 
 class LocalTTSAdapter(TTSPort):
@@ -62,6 +53,7 @@ class LocalTTSAdapter(TTSPort):
         except ValueError:
             self._volume = 1.0
         self._tts_engine = tts_engine
+        self._engine_lock = threading.Lock()
 
     @property
     def voice_id(self) -> str:
@@ -75,29 +67,19 @@ class LocalTTSAdapter(TTSPort):
     def volume(self) -> float:
         return self._volume
 
-    def _get_engine(self) -> Any:
-        """Retrieve or lazily initialize pyttsx3 engine."""
+    def _create_engine(self) -> Any:
+        """Create a pyttsx3 engine; its drivers may only be used by the thread that did."""
         if self._tts_engine is not None:
             return self._tts_engine
-
         try:
             import pyttsx3
 
             engine = pyttsx3.init()
             engine.setProperty("rate", self._rate)
             engine.setProperty("volume", self._volume)
-            if self._voice_id != "default":
-                voices = engine.getProperty("voices")
-                for v in voices:
-                    if self._voice_id.lower() in getattr(v, "name", "").lower() or self._voice_id.lower() in getattr(v, "id", "").lower():
-                        engine.setProperty("voice", v.id)
-                        break
-            self._tts_engine = engine
-            return self._tts_engine
+            return engine
         except Exception as exc:
-            raise TTSProviderError(
-                f"Failed to initialize local pyttsx3 engine: {exc}"
-            ) from exc
+            raise TTSProviderError(f"Failed to initialize local pyttsx3 engine: {exc}") from exc
 
     async def synthesize_speech(
         self,
@@ -121,91 +103,33 @@ class LocalTTSAdapter(TTSPort):
         if not text or not text.strip():
             raise TTSProviderError("Input text for TTS synthesis cannot be empty", code="INVALID_TEXT")
 
-        start_time = time.time()
-        effective_voice = voice_id if voice_id and voice_id != "default" else self._voice_id
-        engine = self._get_engine()
-
-        if hasattr(engine, "synthesize_bytes"):
-            audio_bytes = engine.synthesize_bytes(text, effective_voice, audio_format)
-            latency_ms = round((time.time() - start_time) * 1000, 2)
-            duration = round(len(text) * 0.05, 2)
-            return LocalTTSSynthesisResult(
-                audio_bytes=audio_bytes,
-                audio_format=audio_format,
-                duration_seconds=duration,
-                latency_ms=latency_ms,
-            )
-
-        temp_path: str | None = None
+        started = time.perf_counter()
+        voice = voice_id if voice_id and voice_id != "default" else self._voice_id
         try:
-            with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tmp:
-                temp_path = tmp.name
-
-            if hasattr(engine, "save_to_file") and hasattr(engine, "runAndWait"):
-                engine.save_to_file(text, temp_path)
-                engine.runAndWait()
-            else:
-                audio_bytes = self._generate_synthetic_wav(text, audio_format)
-                latency_ms = round((time.time() - start_time) * 1000, 2)
-                return LocalTTSSynthesisResult(
-                    audio_bytes=audio_bytes,
-                    audio_format=audio_format,
-                    duration_seconds=round(len(text) * 0.05, 2),
-                    latency_ms=latency_ms,
-                )
-
-            if os.path.exists(temp_path) and os.path.getsize(temp_path) > 0:
-                with open(temp_path, "rb") as f:
-                    audio_bytes = f.read()
-            else:
-                audio_bytes = self._generate_synthetic_wav(text, audio_format)
-
-            latency_ms = round((time.time() - start_time) * 1000, 2)
-            duration = round(len(text) * 0.05, 2)
-            return LocalTTSSynthesisResult(
-                audio_bytes=audio_bytes,
-                audio_format=audio_format,
-                duration_seconds=duration,
-                latency_ms=latency_ms,
-            )
-
+            audio_bytes = await asyncio.to_thread(self._synthesize, text, voice)
+            duration = wav_duration_seconds(audio_bytes)
+        except TTSProviderError:
+            raise
         except Exception as exc:
-            if isinstance(exc, TTSProviderError):
-                raise exc
             raise TTSProviderError(f"Local TTS synthesis failed: {exc}") from exc
-        finally:
-            if temp_path and os.path.exists(temp_path):
-                try:
-                    os.unlink(temp_path)
-                except OSError:
-                    pass
+        return LocalTTSSynthesisResult(
+            audio_bytes=audio_bytes,
+            audio_format=replace(audio_format, container="wav"),
+            duration_seconds=round(duration, 2),
+            latency_ms=round((time.perf_counter() - started) * 1000, 2),
+        )
 
-    @staticmethod
-    def _generate_synthetic_wav(text: str, audio_format: AudioFormat) -> bytes:
-        """Generate local offline WAV audio payload bytes for synthesized speech."""
-        import struct
-
-        pcm_data = f"[LOCAL_TTS:{text}]".encode()
-        data_size = len(pcm_data)
-        sample_rate = audio_format.sample_rate
-        channels = audio_format.channels
-        bits_per_sample = 16
-        byte_rate = sample_rate * channels * (bits_per_sample // 8)
-        block_align = channels * (bits_per_sample // 8)
-
-        buf = io.BytesIO()
-        buf.write(b"RIFF")
-        buf.write(struct.pack("<I", 36 + data_size))
-        buf.write(b"WAVE")
-        buf.write(b"fmt ")
-        buf.write(struct.pack("<I", 16))
-        buf.write(struct.pack("<H", 1))
-        buf.write(struct.pack("<H", channels))
-        buf.write(struct.pack("<I", sample_rate))
-        buf.write(struct.pack("<I", byte_rate))
-        buf.write(struct.pack("<H", block_align))
-        buf.write(struct.pack("<H", bits_per_sample))
-        buf.write(b"data")
-        buf.write(struct.pack("<I", data_size))
-        buf.write(pcm_data)
-        return buf.getvalue()
+    def _synthesize(self, text: str, voice: str) -> bytes:
+        with self._engine_lock, tempfile.TemporaryDirectory() as directory:
+            engine = self._create_engine()
+            if voice != "default":
+                for candidate in engine.getProperty("voices"):
+                    if voice.lower() in f"{candidate.name} {candidate.id}".lower():
+                        engine.setProperty("voice", candidate.id)
+                        break
+            output = Path(directory) / "speech.wav"
+            engine.save_to_file(text, str(output))
+            engine.runAndWait()
+            if not output.is_file() or output.stat().st_size <= 44:
+                raise TTSProviderError("The local speech engine produced no audio")
+            return output.read_bytes()

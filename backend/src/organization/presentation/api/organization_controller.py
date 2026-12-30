@@ -7,16 +7,18 @@ and translates Result outputs into HTTP responses. Zero business logic.
 
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends, Header, HTTPException, status
-from shared.kernel.result import Error
+from fastapi import APIRouter, Depends, status
+from shared.presentation.http import (
+    CurrentUser,
+    get_current_user,
+    inject,
+    require_admin,
+    to_http_exception,
+)
 
 from organization.application.commands.change_plan import (
     ChangePlanCommand,
     ChangePlanHandler,
-)
-from organization.application.commands.create_organization import (
-    CreateOrganizationCommand,
-    CreateOrganizationHandler,
 )
 from organization.application.commands.create_workspace import (
     CreateWorkspaceCommand,
@@ -35,7 +37,6 @@ from organization.application.queries.get_workspaces import (
 )
 from organization.presentation.schemas.requests import (
     ChangePlanRequest,
-    CreateOrganizationRequest,
     CreateWorkspaceRequest,
 )
 from organization.presentation.schemas.responses import (
@@ -45,24 +46,6 @@ from organization.presentation.schemas.responses import (
 )
 
 router = APIRouter(prefix="/org", tags=["Organization Management"])
-
-
-def _to_http_exception(error: Error) -> HTTPException:
-    """Map domain Error to FastAPI HTTPException."""
-    status_map = {
-        "VALIDATION_ERROR": status.HTTP_400_BAD_REQUEST,
-        "UNAUTHORIZED": status.HTTP_401_UNAUTHORIZED,
-        "FORBIDDEN": status.HTTP_403_FORBIDDEN,
-        "NOT_FOUND": status.HTTP_404_NOT_FOUND,
-        "CONFLICT": status.HTTP_409_CONFLICT,
-        "LIMIT_EXCEEDED": status.HTTP_422_UNPROCESSABLE_ENTITY,
-        "INVARIANT_VIOLATION": status.HTTP_422_UNPROCESSABLE_ENTITY,
-    }
-    http_status = status_map.get(error.code, status.HTTP_500_INTERNAL_SERVER_ERROR)
-    return HTTPException(
-        status_code=http_status,
-        detail={"code": error.code, "message": error.message, "details": error.details},
-    )
 
 
 def _to_org_response(dto: OrganizationDTO) -> OrganizationResponse:
@@ -90,29 +73,6 @@ def _to_org_response(dto: OrganizationDTO) -> OrganizationResponse:
     )
 
 
-@router.post(
-    "",
-    response_model=OrganizationResponse,
-    status_code=status.HTTP_201_CREATED,
-    summary="Create a new Organization",
-)
-async def create_organization(
-    request: CreateOrganizationRequest,
-    handler: CreateOrganizationHandler = Depends(),
-) -> OrganizationResponse:
-    """Endpoint dispatching CreateOrganizationCommand."""
-    command = CreateOrganizationCommand(
-        name=request.name,
-        billing_email=request.billing_email,
-        tenant_id=request.tenant_id,
-    )
-    result = await handler.handle(command)
-    if result.is_failure:
-        raise _to_http_exception(result.error)
-
-    return _to_org_response(result.value)
-
-
 @router.get(
     "/me",
     response_model=OrganizationResponse,
@@ -120,14 +80,14 @@ async def create_organization(
     summary="Get active tenant Organization details",
 )
 async def get_organization(
-    x_tenant_id: str = Header(..., alias="X-Tenant-ID"),
-    handler: GetOrganizationHandler = Depends(),
+    user: CurrentUser = Depends(get_current_user),
+    handler: GetOrganizationHandler = Depends(inject(GetOrganizationHandler)),
 ) -> OrganizationResponse:
     """Endpoint dispatching GetOrganizationQuery."""
-    query = GetOrganizationQuery(tenant_id=x_tenant_id)
+    query = GetOrganizationQuery(tenant_id=user.tenant_id)
     result = await handler.handle(query)
     if result.is_failure:
-        raise _to_http_exception(result.error)
+        raise to_http_exception(result.error)
 
     return _to_org_response(result.value)
 
@@ -140,17 +100,17 @@ async def get_organization(
 )
 async def create_workspace(
     request: CreateWorkspaceRequest,
-    x_tenant_id: str = Header(..., alias="X-Tenant-ID"),
-    handler: CreateWorkspaceHandler = Depends(),
+    user: CurrentUser = Depends(require_admin),
+    handler: CreateWorkspaceHandler = Depends(inject(CreateWorkspaceHandler)),
 ) -> WorkspaceResponse:
     """Endpoint dispatching CreateWorkspaceCommand."""
     command = CreateWorkspaceCommand(
-        tenant_id=x_tenant_id,
+        tenant_id=user.tenant_id,
         workspace_name=request.workspace_name,
     )
     result = await handler.handle(command)
     if result.is_failure:
-        raise _to_http_exception(result.error)
+        raise to_http_exception(result.error)
 
     ws_dto = result.value
     return WorkspaceResponse(
@@ -168,14 +128,14 @@ async def create_workspace(
     summary="List all Workspaces for Organization",
 )
 async def get_workspaces(
-    x_tenant_id: str = Header(..., alias="X-Tenant-ID"),
-    handler: GetWorkspacesHandler = Depends(),
+    user: CurrentUser = Depends(get_current_user),
+    handler: GetWorkspacesHandler = Depends(inject(GetWorkspacesHandler)),
 ) -> list[WorkspaceResponse]:
     """Endpoint dispatching GetWorkspacesQuery."""
-    query = GetWorkspacesQuery(tenant_id=x_tenant_id)
+    query = GetWorkspacesQuery(tenant_id=user.tenant_id)
     result = await handler.handle(query)
     if result.is_failure:
-        raise _to_http_exception(result.error)
+        raise to_http_exception(result.error)
 
     return [
         WorkspaceResponse(
@@ -193,16 +153,16 @@ async def get_workspaces(
 )
 async def change_plan(
     request: ChangePlanRequest,
-    x_tenant_id: str = Header(..., alias="X-Tenant-ID"),
-    handler: ChangePlanHandler = Depends(),
+    user: CurrentUser = Depends(require_admin),
+    handler: ChangePlanHandler = Depends(inject(ChangePlanHandler)),
 ) -> OrganizationResponse:
     """Endpoint dispatching ChangePlanCommand."""
     command = ChangePlanCommand(
-        tenant_id=x_tenant_id,
+        tenant_id=user.tenant_id,
         target_plan_tier=request.target_plan_tier,
     )
     result = await handler.handle(command)
     if result.is_failure:
-        raise _to_http_exception(result.error)
+        raise to_http_exception(result.error)
 
     return _to_org_response(result.value)

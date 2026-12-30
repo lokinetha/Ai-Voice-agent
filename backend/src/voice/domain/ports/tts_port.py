@@ -11,6 +11,15 @@ from abc import ABC, abstractmethod
 from voice.domain.value_objects.audio_format import AudioFormat
 
 
+class TTSProviderError(Exception):
+    """Controlled exception for Text-to-Speech provider errors."""
+
+    def __init__(self, message: str, code: str = "TTS_PROVIDER_ERROR") -> None:
+        super().__init__(message)
+        self.code = code
+        self.message = message
+
+
 class TTSPort(ABC):
     """Abstract port for Text-to-Speech synthesis."""
 
@@ -31,6 +40,9 @@ class TTSPort(ABC):
             language: Optional target language code (e.g. 'en', 'te', 'en-IN', 'te-IN').
 
         Returns:
-            Synthesized audio bytes.
+            Synthesized audio as a complete WAV file.
+
+        Raises:
+            TTSProviderError: If the text could not be spoken.
         """
         ...

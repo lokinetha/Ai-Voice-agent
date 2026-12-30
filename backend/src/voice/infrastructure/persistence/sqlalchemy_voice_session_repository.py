@@ -4,6 +4,7 @@ SQLAlchemy 2.x Repository Implementation for VoiceSession Aggregate Root.
 
 from __future__ import annotations
 
+from dataclasses import asdict
 from datetime import UTC
 
 from shared.kernel.specification import Specification
@@ -48,6 +49,9 @@ class SqlAlchemyVoiceSessionRepository(VoiceSessionRepository):
 
     def __init__(self, session: AsyncSession) -> None:
         self._session = session
+        # SQLAlchemy references loaded rows only weakly. Without this one, save() would read the
+        # row again and could not tell that it changed after the aggregate was loaded.
+        self._loaded: VoiceSessionModel | None = None
 
     async def get_by_id(self, id: EntityId) -> VoiceSession | None:
         """Retrieve VoiceSession aggregate by ID."""
@@ -56,6 +60,7 @@ class SqlAlchemyVoiceSessionRepository(VoiceSessionRepository):
         model = result.scalar_one_or_none()
         if model is None:
             return None
+        self._loaded = model
         return self._to_aggregate(model)
 
     async def find_by_workspace(self, workspace_id: WorkspaceId) -> list[VoiceSession]:
@@ -84,42 +89,17 @@ class SqlAlchemyVoiceSessionRepository(VoiceSessionRepository):
         return [self._to_aggregate(m) for m in result.scalars().all()]
 
     async def save(self, aggregate: VoiceSession) -> None:
-        """Persist or update VoiceSession aggregate root."""
-        stmt = select(VoiceSessionModel).where(
-            VoiceSessionModel.id == str(aggregate.id.value)
-        )
-        result = await self._session.execute(stmt)
-        existing = result.scalar_one_or_none()
-
+        """Persist or update the VoiceSession with its participants, streams and turns."""
+        model = self._to_model(aggregate)
+        existing = await self._session.get(VoiceSessionModel, model.id)
         if existing is None:
-            model = self._to_model(aggregate)
             self._session.add(model)
         else:
-            existing.status = aggregate.status.value.value
-            existing.error_message = aggregate.error_message
-            existing.version = aggregate.version
-            if aggregate.metrics is not None:
-                existing.metrics_json = {
-                    "total_turns": aggregate.metrics.total_turns,
-                    "audio_duration_seconds": aggregate.metrics.audio_duration_seconds,
-                    "average_latency_ms": aggregate.metrics.average_latency_ms,
-                    "stt_latency_ms": aggregate.metrics.stt_latency_ms,
-                    "tts_latency_ms": aggregate.metrics.tts_latency_ms,
-                }
-
-            # Update turns
-            for t in aggregate.turns:
-                turn_stmt = select(VoiceTurnModel).where(
-                    VoiceTurnModel.id == str(t.id.value)
-                )
-                turn_res = await self._session.execute(turn_stmt)
-                existing_turn = turn_res.scalar_one_or_none()
-                if existing_turn:
-                    existing_turn.transcript = t.transcript
-                    existing_turn.confidence = t.confidence.value
-                    existing_turn.agent_response_text = t.agent_response_text
-                    existing_turn.audio_synthesized = t.audio_synthesized
-                    existing_turn.is_completed = t.is_completed
+            # merge() accepts only the loaded version; the UPDATE verifies it and stores the new one.
+            model.version = existing.version
+            merged = await self._session.merge(model)
+            merged.version = aggregate.version
+        await self._session.flush()
 
     async def delete(self, aggregate: VoiceSession) -> None:
         """Delete VoiceSession aggregate from persistence."""
@@ -146,13 +126,6 @@ class SqlAlchemyVoiceSessionRepository(VoiceSessionRepository):
         telephony_json = {
             "provider_name": aggregate.telephony_provider.provider_name,
             "config": aggregate.telephony_provider.config,
-        }
-        metrics_json = {
-            "total_turns": aggregate.metrics.total_turns,
-            "audio_duration_seconds": aggregate.metrics.audio_duration_seconds,
-            "average_latency_ms": aggregate.metrics.average_latency_ms,
-            "stt_latency_ms": aggregate.metrics.stt_latency_ms,
-            "tts_latency_ms": aggregate.metrics.tts_latency_ms,
         }
 
         participants = [
@@ -212,7 +185,7 @@ class SqlAlchemyVoiceSessionRepository(VoiceSessionRepository):
             stt_provider_json=stt_json,
             tts_provider_json=tts_json,
             telephony_provider_json=telephony_json,
-            metrics_json=metrics_json,
+            metrics_json=asdict(aggregate.metrics),
             version=aggregate.version,
             created_at=aggregate.created_at.value,
             participants=participants,
@@ -240,15 +213,7 @@ class SqlAlchemyVoiceSessionRepository(VoiceSessionRepository):
             config=model.telephony_provider_json.get("config", {}) if model.telephony_provider_json else {},
         )
 
-        metrics = VoiceSessionMetrics()
-        if model.metrics_json:
-            metrics = VoiceSessionMetrics(
-                total_turns=model.metrics_json.get("total_turns", 0),
-                audio_duration_seconds=model.metrics_json.get("audio_duration_seconds", 0.0),
-                average_latency_ms=model.metrics_json.get("average_latency_ms", 0.0),
-                stt_latency_ms=model.metrics_json.get("stt_latency_ms", 0.0),
-                tts_latency_ms=model.metrics_json.get("tts_latency_ms", 0.0),
-            )
+        metrics = VoiceSessionMetrics(**(model.metrics_json or {}))
 
         participants = []
         for p in model.participants:

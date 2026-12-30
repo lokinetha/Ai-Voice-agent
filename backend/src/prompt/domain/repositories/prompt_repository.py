@@ -35,11 +35,28 @@ class PromptRepository(Repository[Prompt, PromptId]):
     ) -> Prompt | None:
         """Find a specific published version snapshot of a Prompt.
 
+        Snapshots never change and stay readable after recompiling and after archiving.
+
         Args:
             prompt_id: PromptId value object.
             version_number: Target version number.
 
         Returns:
             Matching Prompt snapshot or None.
+        """
+        ...
+
+    @abstractmethod
+    async def find_latest_published(self, prompt_id: PromptId) -> Prompt | None:
+        """Find the published version currently in use.
+
+        A newer compilation that is not published yet is not part of it. An archived Prompt
+        has none.
+
+        Args:
+            prompt_id: PromptId value object.
+
+        Returns:
+            Most recent published snapshot or None.
         """
         ...

@@ -5,7 +5,9 @@ Unit tests for Identity Application Command and Query Handlers.
 from __future__ import annotations
 
 import asyncio
+import threading
 import unittest
+from dataclasses import replace
 
 from identity.application.commands.authenticate_user import (
     AuthenticateUserCommand,
@@ -21,7 +23,10 @@ from identity.application.commands.register_user import (
 )
 from identity.application.queries.get_user import GetUserHandler, GetUserQuery
 from identity.domain.entities.user import User
-from identity.domain.repositories.user_repository import UserRepository
+from identity.domain.repositories.user_repository import (
+    EmailAlreadyRegisteredError,
+    UserRepository,
+)
 from identity.domain.services.authentication_service import (
     AuthenticationService,
     PasswordHasherPort,
@@ -47,10 +52,15 @@ class InMemoryUserRepository(UserRepository):
                 return u
         return None
 
-    async def get_by_api_key_hash(self, key_hash: str) -> User | None:
-        return None
+    async def any_exists(self) -> bool:
+        return bool(self.users)
+
+    async def lock_first_signup(self) -> None:
+        pass
 
     async def save(self, aggregate: User) -> None:
+        if any(u.email == aggregate.email and u != aggregate for u in self.users.values()):
+            raise EmailAlreadyRegisteredError(aggregate.email.value)
         self.users[str(aggregate.id.value)] = aggregate
 
     async def delete(self, aggregate: User) -> None:
@@ -64,22 +74,34 @@ class InMemoryUserRepository(UserRepository):
 
 
 class DummyHasher(PasswordHasherPort):
+    """Records what was verified and on which threads hashing work ran."""
+
+    def __init__(self) -> None:
+        self.verified: list[str] = []
+        self.threads: set[int] = set()
+
     def hash(self, plain_password: str) -> str:
+        self.threads.add(threading.get_ident())
         return f"hashed_{plain_password}"
 
     def verify(self, plain_password: str, password_hash: PasswordHash) -> bool:
+        self.threads.add(threading.get_ident())
+        self.verified.append(password_hash.hash_value)
         return password_hash.hash_value == f"hashed_{plain_password}"
+
+    def decoy(self) -> PasswordHash:
+        return PasswordHash("decoy")
 
 
 class DummyTokenService:
     def create_token_pair(self, user_id: str, tenant_id: str, role: str) -> tuple[str, str, int]:
-        return f"access_{user_id}", f"refresh_{user_id}", 3600
+        return f"access_{user_id}", f"refresh_{user_id}_{tenant_id}", 3600
 
     def verify_refresh_token(self, token: str) -> dict[str, str]:
         if not token.startswith("refresh_"):
             raise ValueError("Invalid refresh token")
-        user_id = token.replace("refresh_", "")
-        return {"sub": user_id, "type": "refresh"}
+        _, user_id, tenant_id = token.split("_")
+        return {"sub": user_id, "tenant_id": tenant_id, "type": "refresh"}
 
 
 class DummyUnitOfWork(UnitOfWork):
@@ -115,6 +137,7 @@ class TestIdentityApplicationHandlers(unittest.TestCase):
             handler = RegisterUserHandler(self.repo, self.hasher, self.uow)
             cmd = RegisterUserCommand(
                 tenant_id="tenant-1",
+                granted_by_role="OWNER",
                 email="newuser@enterprise.com",
                 password="secret_password",
                 role="MEMBER",
@@ -131,16 +154,48 @@ class TestIdentityApplicationHandlers(unittest.TestCase):
             handler = RegisterUserHandler(self.repo, self.hasher, self.uow)
             cmd = RegisterUserCommand(
                 tenant_id="tenant-1",
+                granted_by_role="OWNER",
                 email="existing@enterprise.com",
                 password="secret_password",
             )
             res1 = await handler.handle(cmd)
             self.assertTrue(res1.is_success)
 
-            # Second registration attempt with same email
-            res2 = await handler.handle(cmd)
+            # Second registration attempt with the same email in another spelling
+            res2 = await handler.handle(replace(cmd, email="Existing@Enterprise.COM"))
             self.assertTrue(res2.is_failure)
             self.assertEqual(res2.error.code, "CONFLICT")
+
+        asyncio.run(run())
+
+    def test_register_user_conflict_when_another_request_wins_the_race(self) -> None:
+        async def run() -> None:
+            handler = RegisterUserHandler(self.repo, self.hasher, self.uow)
+            cmd = RegisterUserCommand("t1", "OWNER", "raced@enterprise.com", "secret_password")
+            await handler.handle(cmd)
+
+            async def not_visible_yet(email: Email) -> None:
+                return None
+
+            self.repo.get_by_email = not_visible_yet  # type: ignore[method-assign]
+            res = await handler.handle(cmd)
+            self.assertEqual(res.error.code, "CONFLICT")
+
+        asyncio.run(run())
+
+    def test_register_user_cannot_grant_more_than_own_role(self) -> None:
+        async def run() -> None:
+            handler = RegisterUserHandler(self.repo, self.hasher, self.uow)
+            for granted_by, role, code in (
+                ("ADMIN", "OWNER", "FORBIDDEN"),
+                ("SUPER_ADMIN", "SUPER_ADMIN", "FORBIDDEN"),
+                ("OWNER", "VIEWER", "VALIDATION_ERROR"),
+            ):
+                res = await handler.handle(
+                    RegisterUserCommand("t1", granted_by, "x@enterprise.com", "pw", role)
+                )
+                self.assertEqual(res.error.code, code)
+            self.assertEqual(self.repo.users, {})
 
         asyncio.run(run())
 
@@ -148,7 +203,7 @@ class TestIdentityApplicationHandlers(unittest.TestCase):
         async def run() -> None:
             reg_handler = RegisterUserHandler(self.repo, self.hasher, self.uow)
             await reg_handler.handle(
-                RegisterUserCommand("t1", "authuser@enterprise.com", "my_pass")
+                RegisterUserCommand("t1", "OWNER", "authuser@enterprise.com", "my_pass")
             )
 
             auth_handler = AuthenticateUserHandler(
@@ -167,7 +222,7 @@ class TestIdentityApplicationHandlers(unittest.TestCase):
         async def run() -> None:
             reg_handler = RegisterUserHandler(self.repo, self.hasher, self.uow)
             await reg_handler.handle(
-                RegisterUserCommand("t1", "authuser2@enterprise.com", "my_pass")
+                RegisterUserCommand("t1", "OWNER", "authuser2@enterprise.com", "my_pass")
             )
 
             auth_handler = AuthenticateUserHandler(
@@ -179,20 +234,44 @@ class TestIdentityApplicationHandlers(unittest.TestCase):
             self.assertTrue(res.is_failure)
             self.assertEqual(res.error.code, "INVALID_CREDENTIALS")
 
+            # An unknown email gives the same answer after the same hashing work.
+            unknown = await auth_handler.handle(
+                AuthenticateUserCommand("nobody@enterprise.com", "wrong_pass")
+            )
+            self.assertEqual(unknown.error, res.error)
+            self.assertEqual(self.hasher.verified, ["hashed_my_pass", "decoy"])
+
+        asyncio.run(run())
+
+    def test_password_hashing_stays_off_the_event_loop(self) -> None:
+        async def run() -> None:
+            await RegisterUserHandler(self.repo, self.hasher, self.uow).handle(
+                RegisterUserCommand("t1", "OWNER", "slow@enterprise.com", "my_pass")
+            )
+            await AuthenticateUserHandler(
+                self.repo, self.auth_service, self.tokens, self.uow
+            ).handle(AuthenticateUserCommand("slow@enterprise.com", "my_pass"))
+            self.assertTrue(self.hasher.threads)
+            self.assertNotIn(threading.get_ident(), self.hasher.threads)
+
         asyncio.run(run())
 
     def test_refresh_token_success(self) -> None:
         async def run() -> None:
             reg_handler = RegisterUserHandler(self.repo, self.hasher, self.uow)
             reg_res = await reg_handler.handle(
-                RegisterUserCommand("t1", "refreshuser@enterprise.com", "pass")
+                RegisterUserCommand("t1", "OWNER", "refreshuser@enterprise.com", "pass")
             )
             user_id = reg_res.value.id
 
             refresh_handler = RefreshTokenHandler(self.repo, self.tokens)
-            res = await refresh_handler.handle(RefreshTokenCommand(f"refresh_{user_id}"))
+            res = await refresh_handler.handle(RefreshTokenCommand(f"refresh_{user_id}_t1"))
             self.assertTrue(res.is_success)
             self.assertEqual(res.value.user.id, user_id)
+
+            for token in ("access_x", f"refresh_{user_id}_other-tenant", "refresh_gone_t1"):
+                res = await refresh_handler.handle(RefreshTokenCommand(token))
+                self.assertEqual(res.error.code, "UNAUTHORIZED")
 
         asyncio.run(run())
 
@@ -200,14 +279,17 @@ class TestIdentityApplicationHandlers(unittest.TestCase):
         async def run() -> None:
             reg_handler = RegisterUserHandler(self.repo, self.hasher, self.uow)
             reg_res = await reg_handler.handle(
-                RegisterUserCommand("t1", "queryuser@enterprise.com", "pass")
+                RegisterUserCommand("t1", "OWNER", "queryuser@enterprise.com", "pass")
             )
             user_id = reg_res.value.id
 
             get_handler = GetUserHandler(self.repo)
-            res = await get_handler.handle(GetUserQuery(user_id=user_id))
+            res = await get_handler.handle(GetUserQuery(user_id=user_id, tenant_id="t1"))
             self.assertTrue(res.is_success)
             self.assertEqual(res.value.email, "queryuser@enterprise.com")
+
+            other = await get_handler.handle(GetUserQuery(user_id=user_id, tenant_id="t2"))
+            self.assertEqual(other.error.code, "NOT_FOUND")
 
         asyncio.run(run())
 

@@ -7,9 +7,11 @@ Orchestrates Multilingual STT -> Conversation -> AgentRuntimeService (Gemini + P
 
 from __future__ import annotations
 
+import asyncio
 import logging
-import os
 import time
+from dataclasses import replace
+from pathlib import Path
 
 from agent_runtime.application.services.agent_runtime_service import (
     AgentRuntimeService,
@@ -21,16 +23,16 @@ from voice.application.dto.voice_pipeline_dto import (
     VoiceTurnInput,
     VoiceTurnResult,
 )
-from voice.domain.ports.conversation_port import ConversationPort
-from voice.domain.ports.stt_port import STTPort
+from voice.application.services.languages import supported_language
+from voice.application.services.provider_errors import to_stt_error, to_tts_error
+from voice.domain.ports.conversation_port import (
+    ConversationPort,
+    ConversationPortError,
+)
+from voice.domain.ports.stt_port import STTPort, TranscriptionResult
 from voice.domain.ports.tts_port import TTSPort
 from voice.domain.value_objects.audio_chunk import AudioChunk
 from voice.domain.value_objects.audio_format import AudioFormat
-from voice.infrastructure.adapters.local_tts_adapter import TTSProviderError
-from voice.infrastructure.adapters.local_whisper_stt_adapter import (
-    STTProviderError,
-    is_telugu_text,
-)
 
 logger = logging.getLogger(__name__)
 
@@ -50,193 +52,137 @@ class VoiceAgentPipeline:
         self._tts_port = tts_port
         self._conv_port = conversation_port
 
-    async def execute_voice_turn(
-        self, turn_input: VoiceTurnInput
-    ) -> Result[VoiceTurnResult]:
+    async def execute_voice_turn(self, turn_input: VoiceTurnInput) -> Result[VoiceTurnResult]:
         """Execute complete end-to-end multilingual voice turn pipeline."""
-        start_time = time.time()
-        corr_id = (
-            turn_input.correlation_id
-            or f"{turn_input.workspace_id}:{turn_input.conversation_id}"
-        )
+        transcription = await self.transcribe(turn_input)
+        if transcription.is_failure:
+            return Result.fail(transcription.error)
+        return await self.respond(turn_input, transcription.value)
 
-        # Step 1: Read audio input payload
-        payload_bytes = turn_input.audio_bytes
+    async def transcribe(self, turn_input: VoiceTurnInput) -> Result[TranscriptionResult]:
+        """Turn the customer's recording into text in one of the supported languages."""
+        language = supported_language(turn_input.language or settings.whisper_language)
+        if language is None:
+            return self._unsupported(turn_input.language or "")
+
+        audio = turn_input.audio_bytes
         if turn_input.audio_file_path:
-            if not os.path.exists(turn_input.audio_file_path):
-                return Result.fail(
-                    Error(
-                        "FILE_NOT_FOUND",
-                        f"Input audio file not found: {turn_input.audio_file_path}",
-                    )
-                )
+            path = Path(turn_input.audio_file_path)
             try:
-                with open(turn_input.audio_file_path, "rb") as f:
-                    payload_bytes = f.read()
+                audio = await asyncio.to_thread(path.read_bytes)
+            except FileNotFoundError:
+                return Result.fail(Error("FILE_NOT_FOUND", f"Input audio file not found: {path}"))
             except OSError as err:
-                return Result.fail(
-                    Error("READ_ERROR", f"Failed to read input audio file: {err}")
-                )
+                return Result.fail(Error("READ_ERROR", f"Failed to read input audio file: {err}"))
+        if not audio:
+            return Result.fail(Error("INVALID_AUDIO", "Input audio payload cannot be empty"))
 
-        if not payload_bytes:
-            return Result.fail(
-                Error("INVALID_AUDIO", "Input audio payload cannot be empty")
-            )
-
-        # Step 2: Speech-to-Text Transcription with Language Detection
-        stt_start = time.time()
-        fmt = AudioFormat(sample_rate=16000)
-        chunk = AudioChunk(payload=payload_bytes)
-        req_lang = turn_input.language or settings.whisper_language
-
+        started = time.perf_counter()
         try:
-            if hasattr(self._stt_port, "transcribe_detailed"):
-                res_detailed = await self._stt_port.transcribe_detailed(
-                    chunk, fmt, language=req_lang
-                )
-                transcript = res_detailed.text
-                detected_lang = res_detailed.language or settings.default_language
-            else:
-                transcript, _confidence = await self._stt_port.transcribe_audio_chunk(
-                    chunk, fmt, language=req_lang
-                )
-                detected_lang = (
-                    req_lang
-                    if (req_lang and req_lang != "auto")
-                    else settings.default_language
-                )
-        except STTProviderError as err:
-            return Result.fail(
-                Error("STT_FAILURE", f"Speech-to-Text transcription failed: {err.message}")
+            transcription = await self._stt_port.transcribe_detailed(
+                AudioChunk(payload=audio),
+                AudioFormat(sample_rate=16000),
+                language=language,
+                max_seconds=turn_input.max_audio_seconds,
             )
         except Exception as err:
-            return Result.fail(
-                Error("STT_FAILURE", f"Speech-to-Text transcription failed: {err}")
-            )
+            return Result.fail(to_stt_error(err))
 
-        stt_latency = round((time.time() - stt_start) * 1000, 2)
-
-        if not transcript or not transcript.strip():
-            return Result.fail(
-                Error("STT_EMPTY_TRANSCRIPT", "STT transcribed empty speech")
-            )
-
-        # Step 3: Validate language against supported_languages
-        normalized_lang = detected_lang.strip().lower()
-        supported = [s.lower() for s in settings.supported_languages]
-        is_supported = any(
-            normalized_lang == supp or normalized_lang.startswith(supp.split("-")[0])
-            for supp in supported
+        if not transcription.text.strip():
+            return Result.fail(Error("STT_EMPTY_TRANSCRIPT", "No speech was found in the audio"))
+        detected = supported_language(transcription.language)
+        if detected is None:
+            return self._unsupported(transcription.language)
+        return Result.ok(
+            replace(transcription, language=detected, latency_ms=_elapsed_ms(started))
         )
 
-        if not is_supported:
-            return Result.fail(
-                Error(
-                    "UNSUPPORTED_LANGUAGE",
-                    f"Language '{detected_lang}' is not supported. Supported languages: {settings.supported_languages}",
-                )
-            )
-
-        # Step 4: Persist User Transcript in Conversation
-        await self._conv_port.append_message_to_conversation(
-            conversation_id=turn_input.conversation_id,
-            role="CUSTOMER",
-            content=transcript,
+    async def respond(
+        self, turn_input: VoiceTurnInput, transcription: TranscriptionResult
+    ) -> Result[VoiceTurnResult]:
+        """Record what the customer said, generate the agent's reply and speak it."""
+        started = time.perf_counter()
+        correlation_id = (
+            turn_input.correlation_id or f"{turn_input.workspace_id}:{turn_input.conversation_id}"
         )
+        try:
+            await self._conv_port.append_message_to_conversation(
+                conversation_id=turn_input.conversation_id,
+                role="CUSTOMER",
+                content=transcription.text,
+            )
+        except ConversationPortError as err:
+            return Result.fail(Error(err.code, err.message))
 
-        # Step 5: Agent Runtime Orchestration (Agent + Prompt + Context + Knowledge + Gemini LLM)
-        llm_start = time.time()
-        runtime_res = await self._runtime_service.execute_turn(
+        llm_started = time.perf_counter()
+        response = await self._runtime_service.execute_turn(
             workspace_id=turn_input.workspace_id,
             agent_id=turn_input.agent_id,
             conversation_id=turn_input.conversation_id,
-            message_text=transcript,
-            correlation_id=corr_id,
-            language=detected_lang,
+            message_text=transcription.text,
+            correlation_id=correlation_id,
+            language=transcription.language,
         )
+        if response.is_failure:
+            return Result.fail(response.error)
+        reply = response.value.content
+        llm_latency = _elapsed_ms(llm_started)
 
-        if runtime_res.is_failure:
-            return Result.fail(
-                Error(
-                    "AGENT_RUNTIME_FAILURE",
-                    f"Agent runtime execution failed: {runtime_res.error.message}",
-                )
-            )
-
-        agent_response = runtime_res.value
-        agent_text = agent_response.content
-        llm_latency = round((time.time() - llm_start) * 1000, 2)
-
-        # Step 5.1: Language Preservation Validation before TTS
-        if normalized_lang.startswith("te") and agent_text.strip():
-            if not is_telugu_text(agent_text):
-                return Result.fail(
-                    Error(
-                        "LANGUAGE_MISMATCH",
-                        f"Expected Telugu script response for language '{detected_lang}', but agent response was generated in non-Telugu text: '{agent_text[:60]}...'",
-                    )
-                )
-
-        # Step 6: Text-to-Speech Synthesis for Language
-        tts_start = time.time()
+        tts_started = time.perf_counter()
         try:
-            audio_out_bytes = await self._tts_port.synthesize_speech(
-                text=agent_text,
+            audio = await self._tts_port.synthesize_speech(
+                text=reply,
                 voice_id=turn_input.voice_id,
-                audio_format=fmt,
-                language=detected_lang,
-            )
-        except TTSProviderError as err:
-            return Result.fail(
-                Error("TTS_FAILURE", f"Text-to-Speech synthesis failed: {err.message}")
+                audio_format=AudioFormat(sample_rate=16000),
+                language=transcription.language,
             )
         except Exception as err:
-            return Result.fail(
-                Error("TTS_FAILURE", f"Text-to-Speech synthesis failed: {err}")
-            )
+            return Result.fail(to_tts_error(err))
+        tts_latency = _elapsed_ms(tts_started)
 
-        tts_latency = round((time.time() - tts_start) * 1000, 2)
-
-        # Step 7: Write output audio file if configured and payload is valid audio
-        output_path = turn_input.output_audio_path
-        if output_path:
-            # Enforce rule: Never write textual fake TTS output into .wav files
-            is_wav_file = output_path.lower().endswith(".wav")
-            is_real_wav_bytes = audio_out_bytes.startswith(b"RIFF")
-
-            if is_wav_file and not is_real_wav_bytes:
+        if turn_input.output_audio_path:
+            try:
+                await asyncio.to_thread(_write_file, Path(turn_input.output_audio_path), audio)
+            except OSError as err:
                 logger.warning(
-                    "Skipping writing non-WAV TTS payload (%d bytes, starts with %r) to .wav file '%s'",
-                    len(audio_out_bytes),
-                    audio_out_bytes[:10],
-                    output_path,
+                    "Failed to write output audio file to '%s': %s",
+                    turn_input.output_audio_path,
+                    err,
                 )
-            else:
-                try:
-                    parent_dir = os.path.dirname(output_path)
-                    if parent_dir and not os.path.exists(parent_dir):
-                        os.makedirs(parent_dir, exist_ok=True)
-                    with open(output_path, "wb") as f:
-                        f.write(audio_out_bytes)
-                except OSError as err:
-                    logger.warning("Failed to write output audio file to '%s': %s", output_path, err)
-
-        total_latency = round((time.time() - start_time) * 1000, 2)
 
         return Result.ok(
             VoiceTurnResult(
-                transcript=transcript,
-                agent_response_text=agent_text,
-                audio_bytes=audio_out_bytes,
-                output_audio_path=output_path,
+                transcript=transcription.text,
+                agent_response_text=reply,
+                audio_bytes=audio,
+                output_audio_path=turn_input.output_audio_path,
                 workspace_id=turn_input.workspace_id,
                 agent_id=turn_input.agent_id,
                 conversation_id=turn_input.conversation_id,
-                correlation_id=corr_id,
-                detected_language=detected_lang,
-                stt_latency_ms=stt_latency,
+                correlation_id=correlation_id,
+                detected_language=transcription.language,
+                stt_latency_ms=transcription.latency_ms,
                 llm_latency_ms=llm_latency,
                 tts_latency_ms=tts_latency,
-                total_latency_ms=total_latency,
+                total_latency_ms=round(transcription.latency_ms + _elapsed_ms(started), 2),
             )
         )
+
+    @staticmethod
+    def _unsupported(language: str) -> Result[TranscriptionResult]:
+        supported = ", ".join(settings.supported_languages)
+        return Result.fail(
+            Error(
+                "UNSUPPORTED_LANGUAGE",
+                f"Language '{language}' is not supported. Supported languages: {supported}",
+            )
+        )
+
+
+def _elapsed_ms(started: float) -> float:
+    return round((time.perf_counter() - started) * 1000, 2)
+
+
+def _write_file(path: Path, content: bytes) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(content)

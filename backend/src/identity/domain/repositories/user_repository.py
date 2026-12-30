@@ -15,6 +15,10 @@ from identity.domain.entities.user import User
 from identity.domain.value_objects.email import Email
 
 
+class EmailAlreadyRegisteredError(Exception):
+    """Raised by ``save`` when another user already has the email address."""
+
+
 class UserRepository(Repository[User, UserId]):
     """Domain Repository Interface for User Aggregate Root."""
 
@@ -31,13 +35,11 @@ class UserRepository(Repository[User, UserId]):
         ...
 
     @abstractmethod
-    async def get_by_api_key_hash(self, key_hash: str) -> User | None:
-        """Find User aggregate owning the provided API key hash.
+    async def any_exists(self) -> bool:
+        """Whether any user is registered at all."""
+        ...
 
-        Args:
-            key_hash: Hashed secret key string.
-
-        Returns:
-            User aggregate root instance if found, or None.
-        """
+    @abstractmethod
+    async def lock_first_signup(self) -> None:
+        """Make concurrent callers wait until the current transaction ends."""
         ...

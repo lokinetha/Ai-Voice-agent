@@ -35,11 +35,27 @@ class PlaybookRepository(Repository[Playbook, PlaybookId]):
     ) -> Playbook | None:
         """Find a specific published version snapshot of a Playbook.
 
+        Snapshots never change and stay readable after later edits and after archiving.
+
         Args:
             playbook_id: PlaybookId value object.
             version_number: Target version number.
 
         Returns:
             Matching Playbook snapshot or None.
+        """
+        ...
+
+    @abstractmethod
+    async def find_latest_published(self, playbook_id: PlaybookId) -> Playbook | None:
+        """Find the published version currently in use.
+
+        Unpublished edits of the Playbook are not part of it. An archived Playbook has none.
+
+        Args:
+            playbook_id: PlaybookId value object.
+
+        Returns:
+            Most recent published snapshot or None.
         """
         ...

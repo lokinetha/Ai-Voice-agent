@@ -15,6 +15,7 @@ from identity.application.commands.register_user import (
     RegisterUserCommand,
     RegisterUserHandler,
 )
+from identity.application.commands.signup import SignupCommand, SignupHandler
 
 __all__ = [
     "AuthenticateUserCommand",
@@ -23,5 +24,7 @@ __all__ = [
     "RefreshTokenHandler",
     "RegisterUserCommand",
     "RegisterUserHandler",
+    "SignupCommand",
+    "SignupHandler",
     "TokenServicePort",
 ]

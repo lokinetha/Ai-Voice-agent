@@ -13,7 +13,8 @@ from shared.kernel.value_objects import EntityId
 
 from voice.application.dto.voice_dto import VoiceSessionDTO
 from voice.application.mappers.voice_mapper import VoiceMapper
-from voice.domain.ports.stt_port import STTPort
+from voice.application.services.provider_errors import to_stt_error
+from voice.domain.ports.stt_port import STTPort, STTProviderError
 from voice.domain.repositories.voice_session_repository import (
     VoiceSessionRepository,
 )
@@ -74,7 +75,10 @@ class ProcessAudioChunkHandler(CommandHandler[ProcessAudioChunkCommand, VoiceSes
         if fmt is None:
             return Result.fail(Error("INVALID_STATE", "Inbound stream format missing"))
 
-        transcript, confidence = await self._stt.transcribe_audio_chunk(chunk, fmt)
+        try:
+            transcript, confidence = await self._stt.transcribe_audio_chunk(chunk, fmt)
+        except STTProviderError as err:
+            return Result.fail(to_stt_error(err))
 
         if transcript.strip():
             # Start user turn if needed

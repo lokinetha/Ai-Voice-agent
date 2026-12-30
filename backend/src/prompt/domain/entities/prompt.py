@@ -40,7 +40,8 @@ class Prompt(AggregateRoot[PromptId]):
 
     Invariants enforced:
     - Only compiled prompts satisfying PublishablePromptSpec can be published.
-    - Published prompt versions are immutable.
+    - Published prompt versions are immutable: recompiling a published prompt prepares its next
+      version, while the version already published stays available.
     - Preserves Playbook source version metadata.
     - Compilation is deterministic for identical Playbook inputs.
     """
@@ -140,7 +141,11 @@ class Prompt(AggregateRoot[PromptId]):
     # ── Mutators ──────────────────────────────────────────────────────────
 
     def update_metadata(self, name: str, description: str = "") -> Result[None]:
-        """Update Prompt name and description."""
+        """Update Prompt name and description.
+
+        They are labels that are not part of the compiled text, so a published Prompt stays
+        published.
+        """
         if self._status.is_archived:
             return Result.fail(Error("INVALID_STATE", "Cannot update archived prompt"))
 
@@ -149,6 +154,7 @@ class Prompt(AggregateRoot[PromptId]):
 
         self._name = name.strip()
         self._description = description.strip()
+        self._version += 1
         return Result.ok(None)
 
     def set_compilation_result(
@@ -165,6 +171,7 @@ class Prompt(AggregateRoot[PromptId]):
         self._sections = list(sections)
         self._compilation_metadata = metadata
         self._status = PromptStatus.compiled()
+        self._version += 1
 
         self._raise_event(
             PromptCompiled(
@@ -214,6 +221,7 @@ class Prompt(AggregateRoot[PromptId]):
             return Result.fail(Error("INVALID_STATE", "Prompt is already archived"))
 
         self._status = PromptStatus.archived()
+        self._version += 1
         self._raise_event(
             PromptArchived(
                 prompt_id=str(self.id.value),

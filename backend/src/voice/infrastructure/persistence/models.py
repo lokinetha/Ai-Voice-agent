@@ -51,12 +51,15 @@ class VoiceSessionModel(VoiceBase):
         back_populates="session",
         cascade="all, delete-orphan",
         lazy="selectin",
+        # The pair is created together, often with equal timestamps: USER, then AGENT.
+        order_by="(VoiceParticipantModel.created_at, VoiceParticipantModel.role.desc())",
     )
     streams: Mapped[list[AudioStreamModel]] = relationship(
         "AudioStreamModel",
         back_populates="session",
         cascade="all, delete-orphan",
         lazy="selectin",
+        order_by="(AudioStreamModel.created_at, AudioStreamModel.stream_type)",
     )
     turns: Mapped[list[VoiceTurnModel]] = relationship(
         "VoiceTurnModel",
@@ -65,6 +68,9 @@ class VoiceSessionModel(VoiceBase):
         lazy="selectin",
         order_by="VoiceTurnModel.turn_number",
     )
+
+    # An UPDATE fails instead of overwriting a change made since the session was loaded.
+    __mapper_args__ = {"version_id_col": version, "version_id_generator": False}
 
 
 class VoiceParticipantModel(VoiceBase):

@@ -37,15 +37,16 @@ class DeleteDocumentHandler(CommandHandler[DeleteDocumentCommand, None]):
 
     async def handle(self, command: DeleteDocumentCommand) -> Result[None]:
         """Execute Document deletion."""
-        kb = await self._kb_repo.get_by_id(KnowledgeBaseId(command.kb_id))
-        if kb is None:
-            return Result.fail(Error("NOT_FOUND", f"KnowledgeBase '{command.kb_id}' not found"))
-
-        del_res = kb.remove_document(DocumentId(command.document_id))
-        if del_res.is_failure:
-            return Result.fail(del_res.error)
-
         async with self._uow:
+            kb = await self._kb_repo.get_for_update(KnowledgeBaseId(command.kb_id))
+            if kb is None:
+                return Result.fail(Error("NOT_FOUND", f"KnowledgeBase '{command.kb_id}' not found"))
+
+            del_res = kb.remove_document(DocumentId(command.document_id))
+            if del_res.is_failure:
+                await self._uow.rollback()
+                return Result.fail(del_res.error)
+
             await self._kb_repo.save(kb)
             await self._uow.commit()
 

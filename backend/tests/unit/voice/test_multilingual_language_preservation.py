@@ -3,7 +3,7 @@ Unit tests for language preservation across Multilingual Voice Pipeline.
 
 Verifies:
 - te-IN input -> Telugu-script LLM response accepted
-- te-IN input -> English LLM response rejected with LANGUAGE_MISMATCH error
+- te-IN input -> English LLM response is spoken by the English voice
 - en-IN input -> English response accepted
 - Telugu text reaches Piper TTS when te-IN is selected
 """
@@ -12,6 +12,8 @@ from __future__ import annotations
 
 import asyncio
 import unittest
+from types import SimpleNamespace
+from unittest.mock import patch
 
 from agent_runtime.application.dto.agent_runtime_dto import (
     AgentConfigDTO,
@@ -34,7 +36,6 @@ from agent_runtime.infrastructure.adapters.fake_published_prompt_reader_adapter 
 )
 from voice.application.dto.voice_pipeline_dto import VoiceTurnInput
 from voice.application.services.voice_agent_pipeline import VoiceAgentPipeline
-from voice.domain.value_objects.audio_format import AudioFormat
 from voice.infrastructure.adapters.fake_llm_runtime_adapter import (
     FakeLLMRuntimeAdapter,
 )
@@ -61,14 +62,10 @@ class MockPiperEngine:
 
     def __init__(self) -> None:
         self.last_text = ""
-        self.last_voice_id = ""
 
-    def synthesize_bytes(
-        self, text: str, voice_id: str, audio_format: AudioFormat
-    ) -> bytes:
+    def synthesize(self, text: str, syn_config: object = None) -> list[SimpleNamespace]:
         self.last_text = text
-        self.last_voice_id = voice_id
-        return b"RIFF_MOCK_TELUGU_PIPER_WAV_PAYLOAD"
+        return [SimpleNamespace(audio_int16_bytes=b"\x00\x01" * 100, sample_rate=22050)]
 
 
 class TestLanguagePreservation(unittest.TestCase):
@@ -139,8 +136,8 @@ class TestLanguagePreservation(unittest.TestCase):
 
         asyncio.run(run())
 
-    def test_telugu_input_with_english_llm_response_rejected_with_language_mismatch(self) -> None:
-        """Verify te-IN input with English LLM response fails with LANGUAGE_MISMATCH."""
+    def test_telugu_input_with_english_llm_response_uses_the_english_voice(self) -> None:
+        """Verify te-IN input with English LLM response is spoken instead of failing the turn."""
         async def run() -> None:
             fake_llm = FakeLLMRuntimeAdapter(
                 override_response="Hello! I can help you with pricing details."
@@ -156,7 +153,7 @@ class TestLanguagePreservation(unittest.TestCase):
             pipeline = VoiceAgentPipeline(
                 stt_port=FakeSTTAdapter(),
                 agent_runtime_service=runtime_service,
-                tts_port=FakeTTSAdapter(),
+                tts_port=PiperTTSAdapter(),
                 conversation_port=conv_adapter,  # type: ignore[arg-type]
             )
 
@@ -168,10 +165,15 @@ class TestLanguagePreservation(unittest.TestCase):
                 language="te-IN",
             )
 
-            result = await pipeline.execute_voice_turn(turn_input)
-            self.assertTrue(result.is_failure)
-            self.assertEqual(result.error.code, "LANGUAGE_MISMATCH")
-            self.assertIn("Expected Telugu script response", result.error.message)
+            engines = {"en-IN": MockPiperEngine(), "te-IN": MockPiperEngine()}
+            with patch.object(PiperTTSAdapter, "_get_voice_engine", side_effect=engines.get):
+                result = await pipeline.execute_voice_turn(turn_input)
+            self.assertTrue(result.is_success)
+            self.assertEqual(result.value.detected_language, "te-IN")
+            self.assertEqual(
+                engines["en-IN"].last_text, "Hello! I can help you with pricing details."
+            )
+            self.assertEqual(engines["te-IN"].last_text, "")
 
         asyncio.run(run())
 

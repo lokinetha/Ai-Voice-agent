@@ -49,6 +49,16 @@ class ProcessingTaskDTO:
 
 
 @dataclass(frozen=True)
+class KnowledgePassageDTO:
+    """DTO representing a passage found by semantic search."""
+
+    text: str
+    score: float
+    document_id: str
+    file_name: str
+
+
+@dataclass(frozen=True)
 class ProcessingJobDTO:
     """DTO representing a ProcessingJob aggregate root."""
 

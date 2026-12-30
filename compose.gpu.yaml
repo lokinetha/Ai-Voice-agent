@@ -1,0 +1,18 @@
+# Speech recognition on an NVIDIA GPU (needs about 3 GB of video memory for large-v3).
+# Use together with compose.yaml:  docker compose -f compose.yaml -f compose.gpu.yaml up -d --build
+services:
+  app:
+    image: voiceforge-app:gpu
+    build:
+      args:
+        VARIANT: gpu
+    environment:
+      WHISPER_DEVICE: cuda
+      WHISPER_COMPUTE_TYPE: int8_float16
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]

@@ -11,6 +11,7 @@ from identity.domain.factories.user_factory import UserFactory
 from identity.domain.services.authentication_service import AuthenticationService
 from identity.domain.value_objects.email import Email
 from identity.domain.value_objects.password_hash import PasswordHash
+from identity.domain.value_objects.signup_policy import SignupPolicy
 from identity.domain.value_objects.user_role import RoleType, UserRole
 from shared.kernel.value_objects import EntityId, TenantId, UserId
 
@@ -19,8 +20,36 @@ class DummyPasswordHasher:
     def verify(self, plain_password: str, password_hash: PasswordHash) -> bool:
         return plain_password == "secret123" and password_hash.hash_value == "hashed_secret123"
 
+    def decoy(self) -> PasswordHash:
+        # Matches "secret123" on purpose: an unknown user must be refused regardless.
+        return PasswordHash("hashed_secret123")
+
 
 class TestIdentityDomain(unittest.TestCase):
+    def test_email_is_case_insensitive(self):
+        self.assertEqual(Email(" Admin@Enterprise.COM "), Email("admin@enterprise.com"))
+        self.assertEqual(Email("Admin@Enterprise.COM").value, "admin@enterprise.com")
+        for bad in ("", "nobody", "a b@c.com", None):
+            with self.assertRaises(ValueError):
+                Email(bad)
+
+    def test_role_grants(self):
+        self.assertTrue(UserRole.owner().can_grant(UserRole.owner()))
+        self.assertTrue(UserRole.admin().can_grant(UserRole.member()))
+        self.assertFalse(UserRole.admin().can_grant(UserRole.org_admin()))
+        self.assertFalse(UserRole.org_admin().can_grant(UserRole.owner()))
+        for role in RoleType:
+            self.assertFalse(UserRole(role).can_grant(UserRole(RoleType.SUPER_ADMIN)))
+
+    def test_signup_policy(self):
+        for policy, when_empty, when_used in (
+            (SignupPolicy.FIRST_USER, True, False),
+            (SignupPolicy.OPEN, True, True),
+            (SignupPolicy.CLOSED, False, False),
+        ):
+            self.assertEqual(policy.allows_signup(any_user_exists=False), when_empty)
+            self.assertEqual(policy.allows_signup(any_user_exists=True), when_used)
+
     def test_user_factory_creation(self):
         email = Email("admin@enterprise.com")
         pw_hash = PasswordHash.create("hashed_secret123")
@@ -109,6 +138,10 @@ class TestIdentityDomain(unittest.TestCase):
         res_invalid = service.authenticate(user, "wrong_password")
         self.assertTrue(res_invalid.is_failure)
         self.assertEqual(res_invalid.error.code, "INVALID_CREDENTIALS")
+
+        # Unknown user
+        res_unknown = service.authenticate(None, "secret123")
+        self.assertEqual(res_unknown.error, res_invalid.error)
 
 
 if __name__ == "__main__":

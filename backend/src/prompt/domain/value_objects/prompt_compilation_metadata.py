@@ -7,7 +7,7 @@ Preserves source Playbook version and compilation provenance metadata.
 from __future__ import annotations
 
 import hashlib
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 
 from shared.kernel.value_object import ValueObject
@@ -27,7 +27,7 @@ class PromptCompilationMetadata(ValueObject):
 
     source_playbook_id: str = ""
     source_playbook_version: int = 1
-    compiled_at: datetime = datetime.now(UTC)
+    compiled_at: datetime = field(default_factory=lambda: datetime.now(UTC))
     template_name: str = "STANDARD_SYSTEM_PROMPT"
     checksum: str = ""
 

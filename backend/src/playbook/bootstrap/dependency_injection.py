@@ -33,9 +33,6 @@ from playbook.application.queries.list_playbooks import (
     ListPlaybooksHandler,
 )
 from playbook.domain.repositories.playbook_repository import PlaybookRepository
-from playbook.domain.services.playbook_validation_service import (
-    PlaybookValidationService,
-)
 from playbook.infrastructure.persistence.sqlalchemy_playbook_repository import (
     SqlAlchemyPlaybookRepository,
 )
@@ -44,21 +41,16 @@ from playbook.infrastructure.persistence.sqlalchemy_playbook_repository import (
 class PlaybookContainer:
     """Dependency Container for Playbook Context services and handlers."""
 
-    def __init__(self, session: AsyncSession) -> None:
+    def __init__(self, session: AsyncSession, unit_of_work: UnitOfWork | None = None) -> None:
         self._session = session
         self._playbook_repository: PlaybookRepository = (
             SqlAlchemyPlaybookRepository(session)
         )
-        self._validation_service = PlaybookValidationService()
-        self._uow: UnitOfWork = SqlAlchemyUnitOfWork(session)
+        self._uow: UnitOfWork = unit_of_work or SqlAlchemyUnitOfWork(session)
 
     @property
     def playbook_repository(self) -> PlaybookRepository:
         return self._playbook_repository
-
-    @property
-    def validation_service(self) -> PlaybookValidationService:
-        return self._validation_service
 
     @property
     def unit_of_work(self) -> UnitOfWork:
@@ -79,7 +71,6 @@ class PlaybookContainer:
     def get_publish_playbook_handler(self) -> PublishPlaybookHandler:
         return PublishPlaybookHandler(
             playbook_repository=self._playbook_repository,
-            validation_service=self._validation_service,
             unit_of_work=self._uow,
         )
 

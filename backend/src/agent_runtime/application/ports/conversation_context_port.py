@@ -12,20 +12,30 @@ from abc import ABC, abstractmethod
 from agent_runtime.application.dto.agent_runtime_dto import ConversationTurnDTO
 
 
+class ConversationContextError(Exception):
+    """A message could not be recorded, e.g. the conversation is missing or has ended."""
+
+    def __init__(self, code: str, message: str) -> None:
+        super().__init__(message)
+        self.code = code
+        self.message = message
+
+
 class ConversationContextPort(ABC):
     """Abstract port interfacing Agent Runtime with Conversation context."""
 
     @abstractmethod
     async def get_conversation_history(
-        self, conversation_id: str
+        self, conversation_id: str, limit: int | None = None
     ) -> list[ConversationTurnDTO]:
         """Fetch past message turns for conversation history context.
 
         Args:
             conversation_id: Target Conversation ID.
+            limit: Return only this many of the most recent turns.
 
         Returns:
-            List of ConversationTurnDTO objects.
+            List of ConversationTurnDTO objects, oldest first.
         """
         ...
 
@@ -42,5 +52,8 @@ class ConversationContextPort(ABC):
 
         Returns:
             Generated message ID string.
+
+        Raises:
+            ConversationContextError: If the message was not recorded.
         """
         ...

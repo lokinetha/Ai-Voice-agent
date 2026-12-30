@@ -9,9 +9,6 @@ from shared.kernel.unit_of_work import UnitOfWork
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from organization.application.commands.change_plan import ChangePlanHandler
-from organization.application.commands.create_organization import (
-    CreateOrganizationHandler,
-)
 from organization.application.commands.create_workspace import (
     CreateWorkspaceHandler,
 )
@@ -54,12 +51,6 @@ class OrganizationContainer:
     @property
     def unit_of_work(self) -> UnitOfWork:
         return self._uow
-
-    def get_create_organization_handler(self) -> CreateOrganizationHandler:
-        return CreateOrganizationHandler(
-            organization_repository=self._org_repository,
-            unit_of_work=self._uow,
-        )
 
     def get_create_workspace_handler(self) -> CreateWorkspaceHandler:
         return CreateWorkspaceHandler(

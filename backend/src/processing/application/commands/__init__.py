@@ -26,6 +26,14 @@ from processing.application.commands.process_document import (
     ProcessDocumentCommand,
     ProcessDocumentHandler,
 )
+from processing.application.commands.process_knowledge_base import (
+    ProcessKnowledgeBaseCommand,
+    ProcessKnowledgeBaseHandler,
+)
+from processing.application.commands.purge_document import (
+    PurgeDocumentCommand,
+    PurgeDocumentHandler,
+)
 
 __all__ = [
     "AggregateBehaviorPatternsCommand",
@@ -40,4 +48,8 @@ __all__ = [
     "GenerateEmbeddingsHandler",
     "ProcessDocumentCommand",
     "ProcessDocumentHandler",
+    "ProcessKnowledgeBaseCommand",
+    "ProcessKnowledgeBaseHandler",
+    "PurgeDocumentCommand",
+    "PurgeDocumentHandler",
 ]

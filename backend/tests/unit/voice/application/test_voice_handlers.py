@@ -8,6 +8,25 @@ import asyncio
 import unittest
 from typing import Self
 
+from agent_runtime.application.dto.agent_runtime_dto import (
+    AgentConfigDTO,
+    PublishedPromptDTO,
+)
+from agent_runtime.application.services.agent_runtime_service import (
+    AgentRuntimeService,
+)
+from agent_runtime.infrastructure.adapters.fake_agent_config_reader_adapter import (
+    FakeAgentConfigReaderAdapter,
+)
+from agent_runtime.infrastructure.adapters.fake_conversation_context_adapter import (
+    FakeConversationContextAdapter,
+)
+from agent_runtime.infrastructure.adapters.fake_knowledge_retrieval_adapter import (
+    FakeKnowledgeRetrievalAdapter,
+)
+from agent_runtime.infrastructure.adapters.fake_published_prompt_reader_adapter import (
+    FakePublishedPromptReaderAdapter,
+)
 from shared.kernel.domain_event import DomainEvent
 from shared.kernel.specification import Specification
 from shared.kernel.unit_of_work import UnitOfWork
@@ -153,8 +172,28 @@ class TestVoiceHandlers(unittest.TestCase):
         self.tts_adapter = FakeTTSAdapter()
         self.telephony_adapter = FakeTelephonyAdapter()
         self.stream_adapter = FakeAudioStreamAdapter()
-        self.llm_adapter = FakeLLMRuntimeAdapter()
         self.conv_port = MockConversationPort()
+        self.agent_history = FakeConversationContextAdapter()
+        self.runtime_service = AgentRuntimeService(
+            agent_config_port=FakeAgentConfigReaderAdapter(
+                [AgentConfigDTO(agent_id="ag-1", workspace_id="ws-1", name="A", is_active=True)]
+            ),
+            published_prompt_port=FakePublishedPromptReaderAdapter(
+                [
+                    PublishedPromptDTO(
+                        prompt_id="p-1",
+                        agent_id="ag-1",
+                        workspace_id="ws-1",
+                        version=1,
+                        compiled_template="You are helpful.",
+                        is_published=True,
+                    )
+                ]
+            ),
+            conversation_context_port=self.agent_history,
+            knowledge_retrieval_port=FakeKnowledgeRetrievalAdapter(),
+            llm_runtime_port=FakeLLMRuntimeAdapter(),
+        )
 
     def test_full_voice_turn_loop_handlers(self) -> None:
         async def run() -> None:
@@ -194,12 +233,14 @@ class TestVoiceHandlers(unittest.TestCase):
             self.assertEqual(len(self.conv_port.messages), 1)
 
             # 4. Generate Agent Response
-            gen_h = GenerateAgentResponseHandler(self.repo, self.llm_adapter, self.conv_port, self.uow)
+            gen_h = GenerateAgentResponseHandler(self.repo, self.runtime_service, self.uow)
             gen_res = await gen_h.handle(
                 GenerateAgentResponseCommand(session_id=s_id, user_prompt="Hello AI agent")
             )
             self.assertTrue(gen_res.is_success)
-            self.assertEqual(len(self.conv_port.messages), 2)
+            self.assertTrue(gen_res.value.turns[-1].agent_response_text)
+            history = await self.agent_history.get_conversation_history("conv-1")
+            self.assertEqual([m.role for m in history], ["AGENT"])
 
             # 5. Synthesize Response TTS
             synth_h = SynthesizeResponseHandler(self.repo, self.tts_adapter, self.stream_adapter, self.uow)

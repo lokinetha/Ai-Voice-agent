@@ -15,6 +15,7 @@ from sqlalchemy import (
     Integer,
     String,
     Text,
+    func,
 )
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
 
@@ -47,9 +48,16 @@ class PromptModel(PromptBase):
         "compilation_metadata", JSON, nullable=True
     )
     template_json: Mapped[dict[str, Any] | None] = mapped_column("template", JSON, nullable=True)
+    instructions_json: Mapped[list[dict[str, Any]]] = mapped_column(
+        "instructions", JSON, nullable=False
+    )
+    variables_json: Mapped[list[dict[str, Any]]] = mapped_column("variables", JSON, nullable=False)
 
     version: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+
+    # The aggregate advances the version; every UPDATE checks the one it was loaded with.
+    __mapper_args__ = {"version_id_col": version, "version_id_generator": False}
 
     sections: Mapped[list[PromptSectionModel]] = relationship(
         "PromptSectionModel",
@@ -63,12 +71,14 @@ class PromptModel(PromptBase):
         back_populates="prompt",
         cascade="all, delete-orphan",
         lazy="selectin",
+        order_by="PromptConstraintModel.position",
     )
     examples: Mapped[list[PromptExampleModel]] = relationship(
         "PromptExampleModel",
         back_populates="prompt",
         cascade="all, delete-orphan",
         lazy="selectin",
+        order_by="PromptExampleModel.position",
     )
 
 
@@ -123,6 +133,7 @@ class PromptConstraintModel(PromptBase):
     prompt_id: Mapped[str] = mapped_column(
         String(36), ForeignKey("prompts.id", ondelete="CASCADE"), nullable=False, index=True
     )
+    position: Mapped[int] = mapped_column(Integer, nullable=False)
     constraint_type: Mapped[str] = mapped_column(String(100), nullable=False)
     rule_text: Mapped[str] = mapped_column(Text, nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
@@ -139,9 +150,25 @@ class PromptExampleModel(PromptBase):
     prompt_id: Mapped[str] = mapped_column(
         String(36), ForeignKey("prompts.id", ondelete="CASCADE"), nullable=False, index=True
     )
+    position: Mapped[int] = mapped_column(Integer, nullable=False)
     user_input: Mapped[str] = mapped_column(Text, nullable=False)
     ideal_response: Mapped[str] = mapped_column(Text, nullable=False)
     context: Mapped[str] = mapped_column(Text, nullable=False, default="")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
 
     prompt: Mapped[PromptModel] = relationship("PromptModel", back_populates="examples")
+
+
+class PromptVersionModel(PromptBase):
+    """Frozen copy of a Prompt at the moment one of its versions was published."""
+
+    __tablename__ = "prompt_versions"
+
+    prompt_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("prompts.id", ondelete="CASCADE"), primary_key=True
+    )
+    version_number: Mapped[int] = mapped_column(Integer, primary_key=True)
+    snapshot: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False)
+    published_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )

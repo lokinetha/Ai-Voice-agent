@@ -7,8 +7,15 @@ and translates Result outputs into HTTP responses. Zero business logic.
 
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends, HTTPException, status
-from shared.kernel.result import Error
+from fastapi import APIRouter, Depends, status
+from shared.presentation.http import (
+    AccessControl,
+    Resource,
+    get_access,
+    http_error,
+    inject,
+    to_http_exception,
+)
 
 from voice.application.commands.end_voice_session import (
     EndVoiceSessionCommand,
@@ -16,7 +23,6 @@ from voice.application.commands.end_voice_session import (
 )
 from voice.application.commands.generate_agent_response import (
     GenerateAgentResponseCommand,
-    GenerateAgentResponseHandler,
 )
 from voice.application.commands.process_transcript import (
     ProcessTranscriptCommand,
@@ -39,6 +45,8 @@ from voice.application.queries.get_voice_session_metrics import (
     GetVoiceSessionMetricsHandler,
     GetVoiceSessionMetricsQuery,
 )
+from voice.bootstrap.dependency_injection import VoiceContainer
+from voice.presentation.api.dependencies import get_voice_container
 from voice.presentation.schemas.requests import (
     EndVoiceSessionRequest,
     GenerateAgentResponseRequest,
@@ -56,24 +64,6 @@ from voice.presentation.schemas.responses import (
 )
 
 router = APIRouter(prefix="/voice", tags=["Voice Sessions"])
-
-
-def _to_http_exception(error: Error) -> HTTPException:
-    """Map domain Error to FastAPI HTTPException."""
-    status_map = {
-        "VALIDATION_ERROR": status.HTTP_400_BAD_REQUEST,
-        "UNAUTHORIZED": status.HTTP_401_UNAUTHORIZED,
-        "FORBIDDEN": status.HTTP_403_FORBIDDEN,
-        "NOT_FOUND": status.HTTP_404_NOT_FOUND,
-        "CONFLICT": status.HTTP_409_CONFLICT,
-        "INVALID_STATE": status.HTTP_422_UNPROCESSABLE_ENTITY,
-        "INVARIANT_VIOLATION": status.HTTP_422_UNPROCESSABLE_ENTITY,
-    }
-    http_status = status_map.get(error.code, status.HTTP_500_INTERNAL_SERVER_ERROR)
-    return HTTPException(
-        status_code=http_status,
-        detail={"code": error.code, "message": error.message, "details": error.details},
-    )
 
 
 def _to_session_response(dto: VoiceSessionDTO) -> VoiceSessionResponse:
@@ -155,9 +145,21 @@ def _to_session_response(dto: VoiceSessionDTO) -> VoiceSessionResponse:
 )
 async def start_voice_session(
     request: StartVoiceSessionRequest,
-    handler: StartVoiceSessionHandler = Depends(),
+    handler: StartVoiceSessionHandler = Depends(inject(StartVoiceSessionHandler)),
+    container: VoiceContainer = Depends(get_voice_container),
+    access: AccessControl = Depends(get_access),
 ) -> VoiceSessionResponse:
     """Endpoint dispatching StartVoiceSessionCommand."""
+    await access.require_workspace(request.workspace_id)
+    if await access.require(Resource.AGENT, request.agent_id) != request.workspace_id:
+        raise http_error("NOT_FOUND", f"Agent '{request.agent_id}' not found in this workspace")
+    await access.require(Resource.CONVERSATION, request.conversation_id)
+    conversation = await container.conversations.require_open(
+        request.workspace_id, request.agent_id, request.conversation_id
+    )
+    if conversation.is_failure:
+        raise to_http_exception(conversation.error)
+
     command = StartVoiceSessionCommand(
         workspace_id=request.workspace_id,
         agent_id=request.agent_id,
@@ -171,7 +173,7 @@ async def start_voice_session(
     )
     result = await handler.handle(command)
     if result.is_failure:
-        raise _to_http_exception(result.error)
+        raise to_http_exception(result.error)
     return _to_session_response(result.value)
 
 
@@ -184,9 +186,11 @@ async def start_voice_session(
 async def process_transcript(
     session_id: str,
     request: ProcessTranscriptRequest,
-    handler: ProcessTranscriptHandler = Depends(),
+    handler: ProcessTranscriptHandler = Depends(inject(ProcessTranscriptHandler)),
+    access: AccessControl = Depends(get_access),
 ) -> VoiceSessionResponse:
     """Endpoint dispatching ProcessTranscriptCommand."""
+    await access.require(Resource.VOICE_SESSION, session_id)
     command = ProcessTranscriptCommand(
         session_id=session_id,
         transcript=request.transcript,
@@ -194,7 +198,7 @@ async def process_transcript(
     )
     result = await handler.handle(command)
     if result.is_failure:
-        raise _to_http_exception(result.error)
+        raise to_http_exception(result.error)
     return _to_session_response(result.value)
 
 
@@ -207,16 +211,18 @@ async def process_transcript(
 async def generate_agent_response(
     session_id: str,
     request: GenerateAgentResponseRequest,
-    handler: GenerateAgentResponseHandler = Depends(),
+    container: VoiceContainer = Depends(get_voice_container),
+    access: AccessControl = Depends(get_access),
 ) -> VoiceSessionResponse:
     """Endpoint dispatching GenerateAgentResponseCommand."""
+    await access.require(Resource.VOICE_SESSION, session_id)
     command = GenerateAgentResponseCommand(
         session_id=session_id,
         user_prompt=request.user_prompt,
     )
-    result = await handler.handle(command)
+    result = await container.get_generate_agent_response_handler().handle(command)
     if result.is_failure:
-        raise _to_http_exception(result.error)
+        raise to_http_exception(result.error)
     return _to_session_response(result.value)
 
 
@@ -229,16 +235,18 @@ async def generate_agent_response(
 async def synthesize_response(
     session_id: str,
     request: SynthesizeResponseRequest,
-    handler: SynthesizeResponseHandler = Depends(),
+    handler: SynthesizeResponseHandler = Depends(inject(SynthesizeResponseHandler)),
+    access: AccessControl = Depends(get_access),
 ) -> VoiceSessionResponse:
     """Endpoint dispatching SynthesizeResponseCommand."""
+    await access.require(Resource.VOICE_SESSION, session_id)
     command = SynthesizeResponseCommand(
         session_id=session_id,
         voice_id=request.voice_id,
     )
     result = await handler.handle(command)
     if result.is_failure:
-        raise _to_http_exception(result.error)
+        raise to_http_exception(result.error)
     return _to_session_response(result.value)
 
 
@@ -251,16 +259,18 @@ async def synthesize_response(
 async def end_voice_session(
     session_id: str,
     request: EndVoiceSessionRequest,
-    handler: EndVoiceSessionHandler = Depends(),
+    handler: EndVoiceSessionHandler = Depends(inject(EndVoiceSessionHandler)),
+    access: AccessControl = Depends(get_access),
 ) -> VoiceSessionResponse:
     """Endpoint dispatching EndVoiceSessionCommand."""
+    await access.require(Resource.VOICE_SESSION, session_id)
     command = EndVoiceSessionCommand(
         session_id=session_id,
         reason=request.reason,
     )
     result = await handler.handle(command)
     if result.is_failure:
-        raise _to_http_exception(result.error)
+        raise to_http_exception(result.error)
     return _to_session_response(result.value)
 
 
@@ -272,13 +282,15 @@ async def end_voice_session(
 )
 async def get_voice_session(
     session_id: str,
-    handler: GetVoiceSessionHandler = Depends(),
+    handler: GetVoiceSessionHandler = Depends(inject(GetVoiceSessionHandler)),
+    access: AccessControl = Depends(get_access),
 ) -> VoiceSessionResponse:
     """Endpoint dispatching GetVoiceSessionQuery."""
+    await access.require(Resource.VOICE_SESSION, session_id)
     query = GetVoiceSessionQuery(session_id=session_id)
     result = await handler.handle(query)
     if result.is_failure:
-        raise _to_http_exception(result.error)
+        raise to_http_exception(result.error)
     return _to_session_response(result.value)
 
 
@@ -290,13 +302,15 @@ async def get_voice_session(
 )
 async def get_voice_session_metrics(
     session_id: str,
-    handler: GetVoiceSessionMetricsHandler = Depends(),
+    handler: GetVoiceSessionMetricsHandler = Depends(inject(GetVoiceSessionMetricsHandler)),
+    access: AccessControl = Depends(get_access),
 ) -> VoiceSessionMetricsResponse:
     """Endpoint dispatching GetVoiceSessionMetricsQuery."""
+    await access.require(Resource.VOICE_SESSION, session_id)
     query = GetVoiceSessionMetricsQuery(session_id=session_id)
     result = await handler.handle(query)
     if result.is_failure:
-        raise _to_http_exception(result.error)
+        raise to_http_exception(result.error)
     return VoiceSessionMetricsResponse(
         total_turns=result.value.total_turns,
         audio_duration_seconds=result.value.audio_duration_seconds,

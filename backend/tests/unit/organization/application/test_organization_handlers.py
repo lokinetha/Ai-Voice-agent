@@ -11,10 +11,6 @@ from organization.application.commands.change_plan import (
     ChangePlanCommand,
     ChangePlanHandler,
 )
-from organization.application.commands.create_organization import (
-    CreateOrganizationCommand,
-    CreateOrganizationHandler,
-)
 from organization.application.commands.create_workspace import (
     CreateWorkspaceCommand,
     CreateWorkspaceHandler,
@@ -28,13 +24,14 @@ from organization.application.queries.get_workspaces import (
     GetWorkspacesQuery,
 )
 from organization.domain.entities.organization import Organization
+from organization.domain.factories.organization_factory import OrganizationFactory
 from organization.domain.repositories.organization_repository import (
     OrganizationRepository,
 )
 from shared.kernel.domain_event import DomainEvent
 from shared.kernel.specification import Specification
 from shared.kernel.unit_of_work import UnitOfWork
-from shared.kernel.value_objects import OrganizationId, TenantId, WorkspaceId
+from shared.kernel.value_objects import Email, OrganizationId, TenantId, WorkspaceId
 
 
 class InMemoryOrganizationRepository(OrganizationRepository):
@@ -44,7 +41,9 @@ class InMemoryOrganizationRepository(OrganizationRepository):
     async def get_by_id(self, id: OrganizationId) -> Organization | None:
         return self.orgs.get(str(id.value))
 
-    async def get_by_tenant(self, tenant_id: TenantId) -> Organization | None:
+    async def get_by_tenant(
+        self, tenant_id: TenantId, *, for_update: bool = False
+    ) -> Organization | None:
         for o in self.orgs.values():
             if o.tenant_id == tenant_id:
                 return o
@@ -94,38 +93,27 @@ class TestOrganizationApplicationHandlers(unittest.TestCase):
         self.repo = InMemoryOrganizationRepository()
         self.uow = DummyUnitOfWork()
 
-    def test_create_organization_success(self) -> None:
-        async def run() -> None:
-            handler = CreateOrganizationHandler(self.repo, self.uow)
-            cmd = CreateOrganizationCommand(
-                name="Acme Corp",
-                billing_email="billing@acme.com",
-                tenant_id="t-acme-1",
-            )
-            res = await handler.handle(cmd)
-            self.assertTrue(res.is_success)
-            self.assertEqual(res.value.name, "Acme Corp")
-            self.assertEqual(res.value.plan.tier, "FREE")
-            self.assertEqual(len(res.value.workspaces), 1)
-
-        asyncio.run(run())
+    async def _existing_tenant(self, name: str) -> str:
+        organization = OrganizationFactory.create(name=name, billing_email=Email("b@acme.com"))
+        await self.repo.save(organization)
+        return str(organization.tenant_id.value)
 
     def test_create_workspace_success(self) -> None:
         async def run() -> None:
-            create_org_h = CreateOrganizationHandler(self.repo, self.uow)
-            org_res = await create_org_h.handle(
-                CreateOrganizationCommand("Acme", "b@acme.com", "t-ws-1")
-            )
-            tenant_id = org_res.value.tenant_id
+            tenant_id = await self._existing_tenant("Acme")
+            create_ws_h = CreateWorkspaceHandler(self.repo, self.uow)
+            command = CreateWorkspaceCommand(tenant_id=tenant_id, workspace_name="Outbound Sales")
+
+            # The FREE plan is already at its limit of one workspace
+            refused = await create_ws_h.handle(command)
+            self.assertEqual(refused.error.code, "PLAN_LIMIT_EXCEEDED")
+            self.assertFalse(self.uow.committed)
 
             # Upgrade plan to PRO so we can create more workspaces
             change_plan_h = ChangePlanHandler(self.repo, self.uow)
             await change_plan_h.handle(ChangePlanCommand(tenant_id, "PRO"))
 
-            create_ws_h = CreateWorkspaceHandler(self.repo, self.uow)
-            ws_res = await create_ws_h.handle(
-                CreateWorkspaceCommand(tenant_id=tenant_id, workspace_name="Outbound Sales")
-            )
+            ws_res = await create_ws_h.handle(command)
             self.assertTrue(ws_res.is_success)
             self.assertEqual(ws_res.value.name, "Outbound Sales")
 
@@ -133,11 +121,7 @@ class TestOrganizationApplicationHandlers(unittest.TestCase):
 
     def test_get_organization_and_workspaces_queries(self) -> None:
         async def run() -> None:
-            create_org_h = CreateOrganizationHandler(self.repo, self.uow)
-            org_res = await create_org_h.handle(
-                CreateOrganizationCommand("Query Org", "q@org.com", "t-query-1")
-            )
-            tenant_id = org_res.value.tenant_id
+            tenant_id = await self._existing_tenant("Query Org")
 
             get_org_h = GetOrganizationHandler(self.repo)
             res_org = await get_org_h.handle(GetOrganizationQuery(tenant_id=tenant_id))

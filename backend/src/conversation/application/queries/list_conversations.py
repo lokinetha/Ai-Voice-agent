@@ -21,9 +21,11 @@ from conversation.domain.repositories.conversation_repository import (
 
 @dataclass(frozen=True)
 class ListConversationsQuery(Query):
-    """Query requesting Conversations list for a Workspace."""
+    """Query requesting one page of a Workspace's Conversations, newest first."""
 
     workspace_id: str
+    limit: int = 50
+    offset: int = 0
 
 
 class ListConversationsHandler(QueryHandler[ListConversationsQuery, tuple[ConversationDTO, ...]]):
@@ -37,6 +39,11 @@ class ListConversationsHandler(QueryHandler[ListConversationsQuery, tuple[Conver
         if not query.workspace_id:
             return Result.fail(Error("VALIDATION_ERROR", "Workspace ID cannot be empty"))
 
-        convs = await self._conv_repo.find_by_workspace(WorkspaceId(query.workspace_id))
-        dtos = tuple(ConversationMapper.to_conversation_dto(c) for c in convs)
-        return Result.ok(dtos)
+        convs = await self._conv_repo.search(
+            WorkspaceId(query.workspace_id), limit=query.limit, offset=query.offset
+        )
+        return Result.ok(
+            tuple(
+                ConversationMapper.to_conversation_dto(c, include_participants=True) for c in convs
+            )
+        )

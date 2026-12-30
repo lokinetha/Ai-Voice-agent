@@ -23,10 +23,11 @@ class FakeConversationContextAdapter(ConversationContextPort):
         self.conversations[conversation_id] = list(history)
 
     async def get_conversation_history(
-        self, conversation_id: str
+        self, conversation_id: str, limit: int | None = None
     ) -> list[ConversationTurnDTO]:
         """Return history turns for given conversation."""
-        return self.conversations.get(conversation_id, [])
+        turns = self.conversations.get(conversation_id, [])
+        return turns if limit is None else turns[-limit:]
 
     async def append_message(
         self, conversation_id: str, role: str, content: str

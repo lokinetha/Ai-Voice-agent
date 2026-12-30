@@ -2,7 +2,7 @@
 UploadDocument Command and CommandHandler.
 
 Registers a new Document record and its metadata within a KnowledgeBase.
-Does NOT run embeddings or LLMs (delegated to Processing context).
+The Processing context stores and indexes the file itself.
 """
 
 from __future__ import annotations
@@ -18,6 +18,7 @@ from shared.kernel.value_objects import DocumentId, KnowledgeBaseId
 from knowledge.application.dto.knowledge_dto import DocumentDTO
 from knowledge.application.mappers.knowledge_mapper import KnowledgeMapper
 from knowledge.domain.entities.document import Document
+from knowledge.domain.ports.document_quota_port import DocumentQuotaPort
 from knowledge.domain.repositories.knowledge_base_repository import (
     KnowledgeBaseRepository,
 )
@@ -42,9 +43,11 @@ class UploadDocumentHandler(CommandHandler[UploadDocumentCommand, DocumentDTO]):
     def __init__(
         self,
         kb_repository: KnowledgeBaseRepository,
+        quota: DocumentQuotaPort,
         unit_of_work: UnitOfWork,
     ) -> None:
         self._kb_repo = kb_repository
+        self._quota = quota
         self._uow = unit_of_work
 
     async def handle(self, command: UploadDocumentCommand) -> Result[DocumentDTO]:
@@ -60,21 +63,20 @@ class UploadDocumentHandler(CommandHandler[UploadDocumentCommand, DocumentDTO]):
                 source_url=command.source_url,
                 tags=command.tags,
             )
+            doc = Document(id=DocumentId(), file_name=command.file_name, metadata=meta)
         except ValueError as err:
             return Result.fail(Error("VALIDATION_ERROR", str(err)))
 
-        doc_id = DocumentId()
-        doc = Document(
-            id=doc_id,
-            file_name=command.file_name,
-            metadata=meta,
-        )
-
-        add_res = kb.add_document(doc)
-        if add_res.is_failure:
-            return Result.fail(add_res.error)
-
         async with self._uow:
+            quota = await self._quota.reserve(kb.workspace_id)
+            if quota.is_failure:
+                await self._uow.rollback()
+                return Result.fail(quota.error)
+
+            kb = await self._kb_repo.get_for_update(kb.id)
+            if kb is None:
+                return Result.fail(Error("NOT_FOUND", f"KnowledgeBase '{command.kb_id}' not found"))
+            kb.add_document(doc)
             await self._kb_repo.save(kb)
             await self._uow.commit()
 

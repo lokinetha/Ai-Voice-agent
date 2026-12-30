@@ -45,7 +45,9 @@ class Playbook(AggregateRoot[PlaybookId]):
     - Must have a defined persona.
     - Must have at least one goal.
     - Conversation stages must have valid transitions connecting them.
-    - Every published version is immutable and independently identifiable.
+    - Every published version is immutable and independently identifiable: changing a
+      published playbook turns it back into a draft of the next version, while the version
+      already published stays available.
     """
 
     def __init__(
@@ -158,7 +160,7 @@ class Playbook(AggregateRoot[PlaybookId]):
 
         self._name = name.strip()
         self._description = description.strip()
-        self._raise_event(PlaybookUpdated(playbook_id=str(self.id.value), name=self._name))
+        self._record_change()
         return Result.ok(None)
 
     def set_persona(self, persona: Persona) -> Result[None]:
@@ -167,7 +169,7 @@ class Playbook(AggregateRoot[PlaybookId]):
             return Result.fail(Error("INVALID_STATE", "Cannot modify archived playbook"))
 
         self._persona = persona
-        self._raise_event(PlaybookUpdated(playbook_id=str(self.id.value), name=self._name))
+        self._record_change()
         return Result.ok(None)
 
     def set_communication_style(self, style: CommunicationStyle) -> Result[None]:
@@ -176,7 +178,7 @@ class Playbook(AggregateRoot[PlaybookId]):
             return Result.fail(Error("INVALID_STATE", "Cannot modify archived playbook"))
 
         self._communication_style = style
-        self._raise_event(PlaybookUpdated(playbook_id=str(self.id.value), name=self._name))
+        self._record_change()
         return Result.ok(None)
 
     def set_success_criteria(self, criteria: SuccessCriteria) -> Result[None]:
@@ -185,7 +187,7 @@ class Playbook(AggregateRoot[PlaybookId]):
             return Result.fail(Error("INVALID_STATE", "Cannot modify archived playbook"))
 
         self._success_criteria = criteria
-        self._raise_event(PlaybookUpdated(playbook_id=str(self.id.value), name=self._name))
+        self._record_change()
         return Result.ok(None)
 
     def add_goal(self, goal: PlaybookGoal) -> Result[None]:
@@ -194,7 +196,7 @@ class Playbook(AggregateRoot[PlaybookId]):
             return Result.fail(Error("INVALID_STATE", "Cannot modify archived playbook"))
 
         self._goals.append(goal)
-        self._raise_event(PlaybookUpdated(playbook_id=str(self.id.value), name=self._name))
+        self._record_change()
         return Result.ok(None)
 
     def remove_goal(self, goal_id: EntityId) -> Result[None]:
@@ -203,7 +205,7 @@ class Playbook(AggregateRoot[PlaybookId]):
             return Result.fail(Error("INVALID_STATE", "Cannot modify archived playbook"))
 
         self._goals = [g for g in self._goals if g.id != goal_id]
-        self._raise_event(PlaybookUpdated(playbook_id=str(self.id.value), name=self._name))
+        self._record_change()
         return Result.ok(None)
 
     def add_stage(self, stage: PlaybookStage) -> Result[None]:
@@ -212,7 +214,7 @@ class Playbook(AggregateRoot[PlaybookId]):
             return Result.fail(Error("INVALID_STATE", "Cannot modify archived playbook"))
 
         self._stages.append(stage)
-        self._raise_event(PlaybookUpdated(playbook_id=str(self.id.value), name=self._name))
+        self._record_change()
         return Result.ok(None)
 
     def add_rule(self, rule: PlaybookRule) -> Result[None]:
@@ -221,7 +223,7 @@ class Playbook(AggregateRoot[PlaybookId]):
             return Result.fail(Error("INVALID_STATE", "Cannot modify archived playbook"))
 
         self._rules.append(rule)
-        self._raise_event(PlaybookUpdated(playbook_id=str(self.id.value), name=self._name))
+        self._record_change()
         return Result.ok(None)
 
     def add_objection(self, objection: PlaybookObjection) -> Result[None]:
@@ -230,7 +232,7 @@ class Playbook(AggregateRoot[PlaybookId]):
             return Result.fail(Error("INVALID_STATE", "Cannot modify archived playbook"))
 
         self._objections.append(objection)
-        self._raise_event(PlaybookUpdated(playbook_id=str(self.id.value), name=self._name))
+        self._record_change()
         return Result.ok(None)
 
     def add_example(self, example: PlaybookExample) -> Result[None]:
@@ -239,7 +241,7 @@ class Playbook(AggregateRoot[PlaybookId]):
             return Result.fail(Error("INVALID_STATE", "Cannot modify archived playbook"))
 
         self._examples.append(example)
-        self._raise_event(PlaybookUpdated(playbook_id=str(self.id.value), name=self._name))
+        self._record_change()
         return Result.ok(None)
 
     def add_transition(self, transition: PlaybookTransition) -> Result[None]:
@@ -247,18 +249,75 @@ class Playbook(AggregateRoot[PlaybookId]):
         if self._status.is_archived:
             return Result.fail(Error("INVALID_STATE", "Cannot modify archived playbook"))
 
-        stage_ids = {s.id for s in self._stages}
-        if transition.from_stage_id not in stage_ids or transition.to_stage_id not in stage_ids:
-            return Result.fail(
-                Error(
-                    "INVARIANT_VIOLATION",
-                    "Transition connects stage IDs that do not exist in the playbook",
-                )
-            )
+        connected = self._validate_transitions(self._stages, [transition])
+        if connected.is_failure:
+            return connected
 
         self._transitions.append(transition)
-        self._raise_event(PlaybookUpdated(playbook_id=str(self.id.value), name=self._name))
+        self._record_change()
         return Result.ok(None)
+
+    def replace_content(
+        self,
+        goals: Sequence[PlaybookGoal] | None = None,
+        stages: Sequence[PlaybookStage] | None = None,
+        transitions: Sequence[PlaybookTransition] | None = None,
+        rules: Sequence[PlaybookRule] | None = None,
+        objections: Sequence[PlaybookObjection] | None = None,
+        examples: Sequence[PlaybookExample] | None = None,
+    ) -> Result[None]:
+        """Replace whole parts of the playbook; ``None`` leaves a part unchanged.
+
+        Replacing the stages without giving transitions drops the old transitions, because
+        they connect stages that no longer exist.
+        """
+        if self._status.is_archived:
+            return Result.fail(Error("INVALID_STATE", "Cannot modify archived playbook"))
+
+        new_stages = self._stages if stages is None else list(stages)
+        if transitions is not None:
+            new_transitions = list(transitions)
+        else:
+            new_transitions = self._transitions if stages is None else []
+        connected = self._validate_transitions(new_stages, new_transitions)
+        if connected.is_failure:
+            return connected
+
+        self._stages = new_stages
+        self._transitions = new_transitions
+        if goals is not None:
+            self._goals = list(goals)
+        if rules is not None:
+            self._rules = list(rules)
+        if objections is not None:
+            self._objections = list(objections)
+        if examples is not None:
+            self._examples = list(examples)
+        self._record_change()
+        return Result.ok(None)
+
+    @staticmethod
+    def _validate_transitions(
+        stages: Sequence[PlaybookStage], transitions: Sequence[PlaybookTransition]
+    ) -> Result[None]:
+        """Check that every transition connects stages of this playbook."""
+        stage_ids = {s.id for s in stages}
+        for t in transitions:
+            if t.from_stage_id not in stage_ids or t.to_stage_id not in stage_ids:
+                return Result.fail(
+                    Error(
+                        "INVARIANT_VIOLATION",
+                        "Transition connects stage IDs that do not exist in the playbook",
+                    )
+                )
+        return Result.ok(None)
+
+    def _record_change(self) -> None:
+        """Register an edit: published content is immutable, so it continues as a draft."""
+        if self._status.is_published:
+            self._status = PlaybookStatus.draft()
+        self._version += 1
+        self._raise_event(PlaybookUpdated(playbook_id=str(self.id.value), name=self._name))
 
     # ── Lifecycle ─────────────────────────────────────────────────────────
 
@@ -270,16 +329,7 @@ class Playbook(AggregateRoot[PlaybookId]):
         if len(self._goals) == 0:
             return Result.fail(Error("INVARIANT_VIOLATION", "Playbook must have at least one Goal"))
 
-        if len(self._stages) > 1:
-            # Verify every transition connects existing stages
-            stage_ids = {s.id for s in self._stages}
-            for t in self._transitions:
-                if t.from_stage_id not in stage_ids or t.to_stage_id not in stage_ids:
-                    return Result.fail(
-                        Error("INVARIANT_VIOLATION", f"Invalid transition between stages: {t.from_stage_id} -> {t.to_stage_id}")
-                    )
-
-        return Result.ok(None)
+        return self._validate_transitions(self._stages, self._transitions)
 
     def publish(self, label: str = "", changelog: str = "") -> Result[PlaybookVersion]:
         """Publish the Playbook creating an immutable version snapshot."""
@@ -318,6 +368,7 @@ class Playbook(AggregateRoot[PlaybookId]):
             return Result.fail(Error("INVALID_STATE", "Playbook is already archived"))
 
         self._status = PlaybookStatus.archived()
+        self._version += 1
         self._raise_event(
             PlaybookArchived(
                 playbook_id=str(self.id.value),

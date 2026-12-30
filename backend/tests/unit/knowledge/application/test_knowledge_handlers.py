@@ -32,7 +32,9 @@ from knowledge.application.queries.search_metadata import (
     SearchMetadataHandler,
     SearchMetadataQuery,
 )
+from knowledge.domain.entities.chunk import Chunk
 from knowledge.domain.entities.knowledge_base import KnowledgeBase
+from knowledge.domain.ports.document_quota_port import DocumentQuotaPort
 from knowledge.domain.repositories.knowledge_base_repository import (
     KnowledgeBaseRepository,
 )
@@ -40,9 +42,10 @@ from knowledge.domain.services.knowledge_base_indexing_service import (
     KnowledgeBaseIndexingService,
 )
 from shared.kernel.domain_event import DomainEvent
+from shared.kernel.result import Error, Result
 from shared.kernel.specification import Specification
 from shared.kernel.unit_of_work import UnitOfWork
-from shared.kernel.value_objects import KnowledgeBaseId, WorkspaceId
+from shared.kernel.value_objects import DocumentId, KnowledgeBaseId, WorkspaceId
 
 
 class InMemoryKnowledgeBaseRepository(KnowledgeBaseRepository):
@@ -51,6 +54,19 @@ class InMemoryKnowledgeBaseRepository(KnowledgeBaseRepository):
 
     async def get_by_id(self, id: KnowledgeBaseId) -> KnowledgeBase | None:
         return self.kbs.get(str(id.value))
+
+    async def get_for_update(self, kb_id: KnowledgeBaseId) -> KnowledgeBase | None:
+        return await self.get_by_id(kb_id)
+
+    async def fail_interrupted_processing(self, reason: str) -> None:
+        raise NotImplementedError
+
+    async def find_by_document(self, document_id: DocumentId) -> KnowledgeBase | None:
+        return next((kb for kb in self.kbs.values() if kb.get_document(document_id)), None)
+
+    async def get_chunks(self, document_id: DocumentId) -> list[Chunk]:
+        kb = await self.find_by_document(document_id)
+        return list(kb.get_document(document_id).chunks) if kb else []
 
     async def get_by_workspace_and_name(
         self, workspace_id: WorkspaceId, name: str
@@ -76,6 +92,17 @@ class InMemoryKnowledgeBaseRepository(KnowledgeBaseRepository):
 
     async def count(self, spec: Specification[KnowledgeBase]) -> int:
         return len(await self.find(spec))
+
+
+class FakeDocumentQuota(DocumentQuotaPort):
+    def __init__(self, limit: int = 100) -> None:
+        self.remaining = limit
+
+    async def reserve(self, workspace_id: WorkspaceId) -> Result[None]:
+        if self.remaining == 0:
+            return Result.fail(Error("PLAN_LIMIT_EXCEEDED", "The plan allows no more documents"))
+        self.remaining -= 1
+        return Result.ok(None)
 
 
 class DummyUnitOfWork(UnitOfWork):
@@ -127,7 +154,7 @@ class TestKnowledgeApplicationHandlers(unittest.TestCase):
             )
             kb_id = kb_res.value.id
 
-            upload_h = UploadDocumentHandler(self.repo, self.uow)
+            upload_h = UploadDocumentHandler(self.repo, FakeDocumentQuota(), self.uow)
             doc_res = await upload_h.handle(
                 UploadDocumentCommand(
                     kb_id=kb_id,
@@ -155,6 +182,22 @@ class TestKnowledgeApplicationHandlers(unittest.TestCase):
 
         asyncio.run(run())
 
+    def test_upload_is_refused_when_the_plan_limit_is_reached(self) -> None:
+        async def run() -> None:
+            kb_res = await CreateKnowledgeBaseHandler(self.repo, self.uow).handle(
+                CreateKnowledgeBaseCommand(workspace_id="ws-1", name="Full")
+            )
+            handler = UploadDocumentHandler(self.repo, FakeDocumentQuota(limit=1), self.uow)
+            command = UploadDocumentCommand(
+                kb_id=kb_res.value.id, file_name="a.txt", file_type="txt", size_bytes=1
+            )
+            self.assertTrue((await handler.handle(command)).is_success)
+            refused = await handler.handle(command)
+            self.assertEqual(refused.error.code, "PLAN_LIMIT_EXCEEDED")
+            self.assertEqual(self.repo.kbs[kb_res.value.id].document_count, 1)
+
+        asyncio.run(run())
+
     def test_reindex_and_delete_document_handlers(self) -> None:
         async def run() -> None:
             create_h = CreateKnowledgeBaseHandler(self.repo, self.uow)
@@ -163,7 +206,7 @@ class TestKnowledgeApplicationHandlers(unittest.TestCase):
             )
             kb_id = kb_res.value.id
 
-            upload_h = UploadDocumentHandler(self.repo, self.uow)
+            upload_h = UploadDocumentHandler(self.repo, FakeDocumentQuota(), self.uow)
             doc_res = await upload_h.handle(
                 UploadDocumentCommand(kb_id=kb_id, file_name="doc1.pdf", file_type="pdf", size_bytes=1000)
             )

@@ -22,6 +22,10 @@ from voice.application.commands.process_transcript import (
     ProcessTranscriptCommand,
     ProcessTranscriptHandler,
 )
+from voice.application.commands.record_voice_turn import (
+    RecordVoiceTurnCommand,
+    RecordVoiceTurnHandler,
+)
 from voice.application.commands.start_voice_session import (
     StartVoiceSessionCommand,
     StartVoiceSessionHandler,
@@ -42,6 +46,8 @@ __all__ = [
     "ProcessAudioChunkHandler",
     "ProcessTranscriptCommand",
     "ProcessTranscriptHandler",
+    "RecordVoiceTurnCommand",
+    "RecordVoiceTurnHandler",
     "StartVoiceSessionCommand",
     "StartVoiceSessionHandler",
     "SynthesizeResponseCommand",

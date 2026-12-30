@@ -114,6 +114,33 @@ class TestVoiceSessionAggregate(unittest.TestCase):
         self.assertEqual(session.status.value, VoiceSessionStatusType.ENDED)
         self.assertTrue(any(isinstance(e, VoiceSessionEnded) for e in session.domain_events))
 
+    def test_turns_are_completed_and_measured(self) -> None:
+        session = VoiceSessionFactory.create(
+            workspace_id=WorkspaceId("ws-1"),
+            agent_id=AgentId("ag-1"),
+            conversation_id=ConversationId("conv-1"),
+        )
+        self.assertTrue(session.start_turn("USER").is_failure)
+        session.start()
+        version = session.version
+        for transcript in ("What does it cost?", "And when?"):
+            turn = session.start_turn("USER").value
+            session.record_speech_transcribed(str(turn.id.value), transcript, 0.9)
+        session.record_measurements(latency_ms=1000, stt_ms=300)
+        session.start_turn("AGENT")
+        session.record_measurements(latency_ms=2000)
+
+        self.assertEqual(
+            [(t.transcript, t.is_completed) for t in session.turns],
+            [("What does it cost?", True), ("And when?", True), ("", False)],
+        )
+        self.assertGreater(session.version, version)
+        session.end("Done")
+        self.assertEqual(session.metrics.total_turns, 3)
+        self.assertEqual(session.metrics.average_latency_ms, 1500)
+        self.assertEqual(session.metrics.stt_latency_ms, 300)
+        self.assertEqual(session.metrics.tts_latency_ms, 0)
+
     def test_value_object_validations(self) -> None:
         with self.assertRaises(ValueError):
             AudioFormat(sample_rate=-1)

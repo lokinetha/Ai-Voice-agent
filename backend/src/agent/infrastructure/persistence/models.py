@@ -13,9 +13,11 @@ from sqlalchemy import (
     DateTime,
     Float,
     ForeignKey,
+    Index,
     Integer,
     String,
     Text,
+    text,
 )
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
 
@@ -29,6 +31,16 @@ class AgentModel(AgentBase):
     """SQLAlchemy ORM Model mapping 'agents' table."""
 
     __tablename__ = "agents"
+    __table_args__ = (
+        # An archived agent gives its name back.
+        Index(
+            "uq_agents_workspace_id_name_active",
+            "workspace_id",
+            "name",
+            unique=True,
+            postgresql_where=text("status <> 'ARCHIVED'"),
+        ),
+    )
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True)
     workspace_id: Mapped[str] = mapped_column(String(36), nullable=False, index=True)
@@ -42,6 +54,9 @@ class AgentModel(AgentBase):
 
     version: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+
+    # The aggregate advances the version; every UPDATE checks the one it was loaded with.
+    __mapper_args__ = {"version_id_col": version, "version_id_generator": False}
 
     # Embedded configuration relationship models (1-to-1)
     voice_config: Mapped[AgentVoiceConfigModel] = relationship(
@@ -59,10 +74,18 @@ class AgentModel(AgentBase):
 
     # Collections
     tools: Mapped[list[AgentToolModel]] = relationship(
-        "AgentToolModel", back_populates="agent", cascade="all, delete-orphan", lazy="selectin"
+        "AgentToolModel",
+        back_populates="agent",
+        cascade="all, delete-orphan",
+        lazy="selectin",
+        order_by="AgentToolModel.position",
     )
     policies: Mapped[list[AgentPolicyModel]] = relationship(
-        "AgentPolicyModel", back_populates="agent", cascade="all, delete-orphan", lazy="selectin"
+        "AgentPolicyModel",
+        back_populates="agent",
+        cascade="all, delete-orphan",
+        lazy="selectin",
+        order_by="AgentPolicyModel.position",
     )
 
 
@@ -70,11 +93,11 @@ class AgentVoiceConfigModel(AgentBase):
     __tablename__ = "agent_voice_configs"
 
     agent_id: Mapped[str] = mapped_column(String(36), ForeignKey("agents.id", ondelete="CASCADE"), primary_key=True)
-    tts_provider: Mapped[str] = mapped_column(String(50), nullable=False, default="elevenlabs")
+    tts_provider: Mapped[str] = mapped_column(String(50), nullable=False)
     voice_id: Mapped[str] = mapped_column(String(255), nullable=False)
     speed: Mapped[float] = mapped_column(Float, nullable=False, default=1.0)
     pitch: Mapped[float] = mapped_column(Float, nullable=False, default=1.0)
-    language: Mapped[str] = mapped_column(String(10), nullable=False, default="en-US")
+    language: Mapped[str] = mapped_column(String(10), nullable=False)
 
     agent: Mapped[AgentModel] = relationship("AgentModel", back_populates="voice_config")
 
@@ -96,9 +119,9 @@ class AgentLLMConfigModel(AgentBase):
 
     agent_id: Mapped[str] = mapped_column(String(36), ForeignKey("agents.id", ondelete="CASCADE"), primary_key=True)
     provider: Mapped[str] = mapped_column(String(50), nullable=False, default="gemini")
-    model: Mapped[str] = mapped_column(String(100), nullable=False, default="gemini-2.0-flash")
-    temperature: Mapped[float] = mapped_column(Float, nullable=False, default=0.2)
-    max_tokens: Mapped[int] = mapped_column(Integer, nullable=False, default=500)
+    model: Mapped[str] = mapped_column(String(100), nullable=False)
+    temperature: Mapped[float] = mapped_column(Float, nullable=False)
+    max_tokens: Mapped[int] = mapped_column(Integer, nullable=False)
     context_window: Mapped[int] = mapped_column(Integer, nullable=False, default=128000)
 
     agent: Mapped[AgentModel] = relationship("AgentModel", back_populates="llm_config")
@@ -120,6 +143,7 @@ class AgentToolModel(AgentBase):
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True)
     agent_id: Mapped[str] = mapped_column(String(36), ForeignKey("agents.id", ondelete="CASCADE"), nullable=False, index=True)
+    position: Mapped[int] = mapped_column(Integer, nullable=False)
     name: Mapped[str] = mapped_column(String(255), nullable=False)
     tool_type: Mapped[str] = mapped_column(String(50), nullable=False)
     schema_json: Mapped[dict[str, Any]] = mapped_column("schema", JSON, nullable=False)
@@ -134,6 +158,7 @@ class AgentPolicyModel(AgentBase):
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True)
     agent_id: Mapped[str] = mapped_column(String(36), ForeignKey("agents.id", ondelete="CASCADE"), nullable=False, index=True)
+    position: Mapped[int] = mapped_column(Integer, nullable=False)
     policy_type: Mapped[str] = mapped_column(String(50), nullable=False)
     rule: Mapped[str] = mapped_column(Text, nullable=False)
     violation_action: Mapped[str] = mapped_column(String(100), nullable=False, default="transfer_to_human")

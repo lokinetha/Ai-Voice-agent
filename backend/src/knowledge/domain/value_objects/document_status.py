@@ -59,3 +59,7 @@ class DocumentStatus(ValueObject):
     @property
     def is_indexed(self) -> bool:
         return self.value == DocumentStatusType.INDEXED
+
+    @property
+    def is_failed(self) -> bool:
+        return self.value == DocumentStatusType.FAILED

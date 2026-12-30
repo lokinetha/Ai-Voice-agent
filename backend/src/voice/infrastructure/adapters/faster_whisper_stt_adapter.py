@@ -7,35 +7,51 @@ and multilingual transcription support (English, Telugu).
 
 from __future__ import annotations
 
-import io
+import asyncio
+import ctypes
+import logging
+import math
 import os
-import tempfile
+import sys
+import threading
 import time
+from collections.abc import Callable, Iterator
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 from shared.config.settings import settings
 
-from voice.domain.ports.stt_port import STTPort
+from voice.domain.ports.stt_port import (
+    STTPort,
+    STTProviderError,
+    TranscriptionResult,
+)
 from voice.domain.value_objects.audio_chunk import AudioChunk
 from voice.domain.value_objects.audio_format import AudioFormat
-from voice.infrastructure.adapters.local_whisper_stt_adapter import (
-    STTProviderError,
-    WhisperTranscriptionResult,
-    is_telugu_text,
-)
+from voice.infrastructure.adapters.audio_decoder import SAMPLE_RATE, decode_audio
+
+logger = logging.getLogger(__name__)
+
+# Bounds the memory one uploaded recording can take (about 350 MB while decoding).
+MAX_RECORDING_SECONDS = 3600.0
+
+# Up to this much speech is transcribed without giving other callers a turn in between.
+_SINGLE_JOB_SECONDS = 60
+# Whisper prepares all the audio it is given at once, which takes about 50 MB per minute and
+# keeps everybody else waiting. Longer recordings are therefore passed on in pieces.
+_MAX_PIECE_SECONDS = 300
+
+# CTranslate2 loads these on first use. On Linux it aborts the process when cuDNN is missing.
+_LINUX_CUDA_LIBRARIES = ("libcublas.so.12", "libcudnn.so.9")
 
 
 def normalize_faster_whisper_input_language(lang: str | None) -> str | None:
     """Normalize input locale/language code for faster-whisper (e.g. 'te-IN' -> 'te', 'auto' -> None)."""
     if not lang or lang.strip().lower() == "auto":
         return None
-    code = lang.strip().lower()
-    if code.startswith("te"):
-        return "te"
-    if code.startswith("en"):
-        return "en"
-    return code.split("-")[0]
+    return lang.strip().lower().split("-")[0]
 
 
 def map_whisper_language_to_locale(lang_code: str | None) -> str:
@@ -43,11 +59,131 @@ def map_whisper_language_to_locale(lang_code: str | None) -> str:
     if not lang_code:
         return settings.default_language
     code = lang_code.strip().lower()
-    if code.startswith("te"):
-        return "te-IN"
-    if code.startswith("en"):
-        return "en-IN"
+    for locale in settings.supported_languages:
+        if locale.lower().split("-")[0] == code:
+            return locale
     return lang_code
+
+
+class _SharedModel:
+    """One loaded Whisper model and the only thread that may use it.
+
+    The single worker thread serialises GPU access and serves callers in order of arrival.
+    A long recording submits one job per audio window, but an utterance is a single job. So a
+    live turn that arrives while a recording is being processed waits for one window only.
+    """
+
+    _instances: dict[tuple[str, str, str], _SharedModel] = {}
+    _instances_lock = threading.Lock()
+
+    def __init__(self, load: Callable[[], Any]) -> None:
+        self._load = load
+        self._model: Any = None
+        self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="whisper")
+
+    @classmethod
+    def get(cls, path: str, device: str, compute_type: str) -> _SharedModel:
+        """Return the process-wide model for this configuration."""
+        key = (path, device, compute_type)
+        with cls._instances_lock:
+            if key not in cls._instances:
+                cls._instances[key] = cls(lambda: _load_model(path, device, compute_type))
+            return cls._instances[key]
+
+    async def run[T](self, job: Callable[[Any], T]) -> T:
+        """Run ``job(model)`` on the model's thread, loading the model first if necessary."""
+
+        def work() -> T:
+            if self._model is None:
+                self._model = self._load()
+            return job(self._model)
+
+        return await asyncio.get_running_loop().run_in_executor(self._executor, work)
+
+
+def _load_model(path: str, device: str, compute_type: str) -> Any:
+    """Load the model on the configured device, or on the CPU when CUDA cannot be used."""
+    if (os.path.sep in path or "/" in path) and not os.path.exists(path):
+        raise STTProviderError(
+            f"faster-whisper model directory not found at path: '{path}'", code="MODEL_NOT_FOUND"
+        )
+    if device != "cpu":
+        try:
+            return _load_on_cuda(path, compute_type)
+        except Exception as exc:
+            logger.warning(
+                "Whisper cannot use CUDA (%s); using the CPU with int8 instead, "
+                "which is many times slower",
+                exc,
+            )
+            compute_type = "int8"
+    try:
+        return _load_on_cpu(path, compute_type)
+    except Exception as exc:
+        raise STTProviderError(
+            f"faster-whisper model loading failed from '{path}': {exc}", code="MODEL_LOAD_FAILED"
+        ) from exc
+
+
+def _load_on_cuda(path: str, compute_type: str) -> Any:
+    import ctranslate2
+    import numpy as np
+    from faster_whisper import WhisperModel
+
+    if ctranslate2.get_cuda_device_count() == 0:
+        raise RuntimeError("no CUDA device found")
+    if sys.platform == "win32":
+        try:
+            import torch  # noqa: F401 - makes the CUDA DLLs bundled with it loadable
+        except ImportError:
+            pass
+    else:
+        for library in _LINUX_CUDA_LIBRARIES:
+            ctypes.CDLL(library)
+
+    model = WhisperModel(path, device="cuda", compute_type=compute_type)
+    # Missing CUDA libraries and lack of memory only show up when the model is used.
+    model.detect_language(np.zeros(SAMPLE_RATE, dtype=np.float32))
+    return model
+
+
+def _load_on_cpu(path: str, compute_type: str) -> Any:
+    import ctranslate2
+    from faster_whisper import WhisperModel
+
+    if compute_type not in ("auto", "default", *ctranslate2.get_supported_compute_types("cpu")):
+        compute_type = "int8"  # e.g. the GPU-only default 'int8_float16'
+    return WhisperModel(
+        path, device="cpu", compute_type=compute_type, cpu_threads=(os.cpu_count() or 8) // 2
+    )
+
+
+@dataclass
+class _Transcript:
+    """Text put together from the segments Whisper returns."""
+
+    pieces: list[str] = field(default_factory=list)
+    tokens: int = 0
+    log_probability: float = 0.0
+
+    def start_piece(self) -> None:
+        self.pieces.append("")
+
+    def add(self, segment: Any) -> None:
+        self.pieces[-1] += segment.text
+        self.tokens += len(segment.tokens)
+        self.log_probability += segment.avg_logprob * len(segment.tokens)
+
+    @property
+    def text(self) -> str:
+        return " ".join(text for piece in self.pieces if (text := piece.strip()))
+
+    @property
+    def confidence(self) -> float:
+        """The average probability of the tokens."""
+        if not self.tokens:
+            return 0.0
+        return round(min(math.exp(self.log_probability / self.tokens), 1.0), 3)
 
 
 class FasterWhisperSTTAdapter(STTPort):
@@ -63,44 +199,23 @@ class FasterWhisperSTTAdapter(STTPort):
         temperature: float = 0.0,
         whisper_model_instance: Any | None = None,
     ) -> None:
-        """Initialize FasterWhisperSTTAdapter."""
-        raw_path = (
-            model_path
-            if model_path is not None and model_path.strip() != ""
-            else settings.whisper_model_path
-        )
-        self._model_name = (
-            model_name
-            if model_name is not None and model_name.strip() != ""
-            else settings.whisper_model
-        )
-
-        if raw_path:
-            path_obj = Path(raw_path)
-            if path_obj.is_absolute():
-                self._model_path = str(path_obj)
-            elif (settings.project_root / path_obj).exists():
-                self._model_path = str(settings.project_root / path_obj)
-            elif "/" in raw_path or "\\" in raw_path:
-                self._model_path = str(settings.project_root / path_obj)
-            else:
-                self._model_path = raw_path
+        """Initialize the adapter; the model is loaded on first use or by ``warm_up``."""
+        raw_path = (model_path or "").strip() or settings.whisper_model_path
+        if not raw_path:
+            self._model_path = (model_name or "").strip() or settings.whisper_model
+        elif "/" in raw_path or "\\" in raw_path:
+            self._model_path = str(settings.project_root / Path(raw_path))
         else:
-            self._model_path = self._model_name
+            self._model_path = raw_path  # a model name such as 'large-v3'
 
-        self._device = (
-            device
-            if device is not None and device.strip() != ""
-            else settings.whisper_device
-        )
-        self._compute_type = (
-            compute_type
-            if compute_type is not None and compute_type.strip() != ""
-            else settings.whisper_compute_type
-        )
+        self._device = ((device or "").strip() or settings.whisper_device).lower()
+        self._compute_type = (compute_type or "").strip() or settings.whisper_compute_type
         self._beam_size = beam_size
         self._temperature = temperature
-        self._whisper_model = whisper_model_instance
+        if whisper_model_instance is not None:
+            self._model = _SharedModel(lambda: whisper_model_instance)
+        else:
+            self._model = _SharedModel.get(self._model_path, self._device, self._compute_type)
 
     @property
     def model_path(self) -> str:
@@ -122,61 +237,9 @@ class FasterWhisperSTTAdapter(STTPort):
     def temperature(self) -> float:
         return self._temperature
 
-    def _get_model(self) -> Any:
-        """Retrieve or lazily initialize the faster-whisper WhisperModel instance."""
-        if self._whisper_model is not None:
-            return self._whisper_model
-
-        model_target = self._model_path
-
-        # If a directory/file path is specified, check existence
-        if os.path.sep in model_target or "/" in model_target or Path(model_target).is_absolute():
-            if not os.path.exists(model_target):
-                raise STTProviderError(
-                    f"faster-whisper model directory not found at path: '{model_target}'",
-                    code="MODEL_NOT_FOUND",
-                )
-
-        # Check CUDA availability if device='cuda'
-        if self._device.lower() == "cuda":
-            try:
-                import torch
-
-                if not torch.cuda.is_available():
-                    raise STTProviderError(
-                        "CUDA is configured for faster-whisper but PyTorch CUDA is not available",
-                        code="CUDA_UNAVAILABLE",
-                    )
-            except ImportError:
-                pass
-
-        try:
-            from faster_whisper import WhisperModel
-
-            self._whisper_model = WhisperModel(
-                model_target,
-                device=self._device,
-                compute_type=self._compute_type,
-            )
-            return self._whisper_model
-        except STTProviderError as err:
-            raise err
-        except Exception as exc:
-            err_msg = str(exc)
-            if "CUDA" in err_msg or "cuda" in err_msg or "cublas" in err_msg.lower():
-                raise STTProviderError(
-                    f"faster-whisper CUDA initialization failed: {exc}",
-                    code="CUDA_UNAVAILABLE",
-                ) from exc
-            if "model" in err_msg.lower() or "find" in err_msg.lower() or "path" in err_msg.lower():
-                raise STTProviderError(
-                    f"faster-whisper model loading failed from '{model_target}': {exc}",
-                    code="MODEL_LOAD_FAILED",
-                ) from exc
-            raise STTProviderError(
-                f"faster-whisper initialization failed: {exc}",
-                code="MODEL_LOAD_FAILED",
-            ) from exc
+    async def warm_up(self) -> None:
+        """Load the model now, so the first transcription is not delayed."""
+        await self._model.run(lambda model: None)
 
     async def transcribe_audio_chunk(
         self,
@@ -193,131 +256,137 @@ class FasterWhisperSTTAdapter(STTPort):
         chunk: AudioChunk,
         audio_format: AudioFormat,
         language: str | None = None,
-    ) -> WhisperTranscriptionResult:
-        """Detailed transcription returning transcript text, confidence, language, and timing metadata."""
+        max_seconds: float | None = None,
+    ) -> TranscriptionResult:
+        """Transcribe raw PCM or an audio file; audio without speech gives an empty text."""
         if not chunk.payload:
             raise STTProviderError("Audio chunk payload cannot be empty", code="INVALID_AUDIO")
 
-        start_time = time.time()
-        payload = chunk.payload
-        input_lang = normalize_faster_whisper_input_language(language)
-
-        # 1. Plain string / mock payload shortcut
+        started = time.perf_counter()
         try:
-            raw_str = payload.decode("utf-8", errors="strict").strip()
-            if raw_str and not raw_str.startswith("RIFF") and not raw_str.startswith("\x00"):
-                latency_ms = round((time.time() - start_time) * 1000, 2)
-                detected_lang = "te-IN" if is_telugu_text(raw_str) else (language or "en-IN")
-                return WhisperTranscriptionResult(
-                    text=raw_str,
-                    confidence=0.95,
-                    language=detected_lang,
-                    duration_seconds=round(len(payload) / 100.0, 2),
-                    latency_ms=latency_ms,
-                )
-        except UnicodeDecodeError:
-            pass
-
-        # 2. Mock model engine support for fast unit testing
-        model = self._get_model()
-        if hasattr(model, "transcribe_bytes"):
-            raw_res = model.transcribe_bytes(payload)
-            latency_ms = round((time.time() - start_time) * 1000, 2)
-            if isinstance(raw_res, dict):
-                res_lang = map_whisper_language_to_locale(raw_res.get("language"))
-                return WhisperTranscriptionResult(
-                    text=raw_res.get("text", "").strip(),
-                    confidence=float(raw_res.get("confidence", 0.95)),
-                    language=res_lang,
-                    duration_seconds=float(raw_res.get("duration", 0.0)),
-                    latency_ms=latency_ms,
-                )
-            text_val = str(raw_res).strip()
-            detected_lang = "te-IN" if is_telugu_text(text_val) else (language or "en-IN")
-            return WhisperTranscriptionResult(
-                text=text_val,
-                confidence=0.95,
-                language=detected_lang,
-                latency_ms=latency_ms,
+            pieces, duration = await asyncio.to_thread(
+                self._extract_speech,
+                chunk.payload,
+                audio_format,
+                max_seconds or MAX_RECORDING_SECONDS,
             )
-
-        # 3. Transcribe audio payload using faster-whisper model
-        temp_path: str | None = None
-        try:
-            with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tmp:
-                temp_path = tmp.name
-                if not payload.startswith(b"RIFF"):
-                    tmp.write(self._create_wav_header(payload, audio_format))
-                tmp.write(payload)
-
-            segments, info = model.transcribe(
-                temp_path,
-                language=input_lang,
-                task="transcribe",
-                beam_size=self._beam_size,
-                temperature=self._temperature,
-            )
-
-            segment_list = list(segments)
-            text = "".join(s.text for s in segment_list).strip()
-
-            raw_lang = getattr(info, "language", input_lang or "en")
-            detected_locale = map_whisper_language_to_locale(raw_lang)
-            confidence = float(getattr(info, "language_probability", 0.95))
-
-            latency_ms = round((time.time() - start_time) * 1000, 2)
-            info_duration = getattr(info, "duration", None)
-            if info_duration is None:
-                sample_rate = audio_format.sample_rate or 16000
-                info_duration = len(payload) / (sample_rate * 2)
-            duration = float(info_duration)
-
-            return WhisperTranscriptionResult(
-                text=text,
-                confidence=confidence,
-                language=detected_locale,
-                duration_seconds=round(duration, 2),
-                latency_ms=latency_ms,
-            )
-
-        except STTProviderError as err:
-            raise err
+            whisper_language = normalize_faster_whisper_input_language(language)
+            text, confidence = "", 0.0
+            if pieces:
+                transcript, whisper_language = await self._transcribe(pieces, whisper_language)
+                text, confidence = transcript.text, transcript.confidence
+        except STTProviderError:
+            raise
         except Exception as exc:
             raise STTProviderError(
-                f"faster-whisper transcription failed: {exc}",
-                code="TRANSCRIPTION_FAILED",
+                f"faster-whisper transcription failed: {exc}", code="TRANSCRIPTION_FAILED"
             ) from exc
-        finally:
-            if temp_path and os.path.exists(temp_path):
-                try:
-                    os.unlink(temp_path)
-                except OSError:
-                    pass
+
+        return TranscriptionResult(
+            text=text,
+            confidence=confidence,
+            language=map_whisper_language_to_locale(whisper_language),
+            duration_seconds=round(duration, 2),
+            latency_ms=round((time.perf_counter() - started) * 1000, 2),
+        )
 
     @staticmethod
-    def _create_wav_header(pcm_bytes: bytes, audio_format: AudioFormat) -> bytes:
-        """Create standard 44-byte WAV header for raw PCM audio payload."""
-        import struct
+    def _extract_speech(
+        payload: bytes, audio_format: AudioFormat, max_seconds: float
+    ) -> tuple[list[Any], float]:
+        """Decode audio and cut out silence and noise, for which Whisper invents text.
 
-        data_size = len(pcm_bytes)
-        sample_rate = audio_format.sample_rate
-        channels = audio_format.channels
-        bits_per_sample = 16
-        byte_rate = sample_rate * channels * (bits_per_sample // 8)
-        block_align = channels * (bits_per_sample // 8)
+        Returns the speech samples, cut at pauses into pieces of at most ``_MAX_PIECE_SECONDS``
+        (none without speech), and the duration of the whole audio.
+        """
+        import numpy as np
+        from faster_whisper.vad import VadOptions, get_speech_timestamps
 
-        buf = io.BytesIO()
-        buf.write(b"RIFF")
-        buf.write(struct.pack("<I", 36 + data_size))
-        buf.write(b"WAVE")
-        buf.write(b"fmt ")
-        buf.write(struct.pack("<I", 16))
-        buf.write(struct.pack("<H", 1))
-        buf.write(struct.pack("<H", channels))
-        buf.write(struct.pack("<I", sample_rate))
-        buf.write(struct.pack("<I", byte_rate))
-        buf.write(struct.pack("<H", block_align))
-        buf.write(struct.pack("<H", bits_per_sample))
-        buf.write(b"data")
-        buf.write(struct.pack("<I", data_size))
-        return buf.getvalue()
+        audio = decode_audio(payload, audio_format, max_seconds)
+        spans = get_speech_timestamps(
+            audio,
+            VadOptions(min_speech_duration_ms=100, max_speech_duration_s=_MAX_PIECE_SECONDS),
+        )
+        pieces: list[list[Any]] = []
+        room = 0
+        for span in spans:
+            part = audio[span["start"] : span["end"]]
+            if len(part) > room:
+                pieces.append([])
+                room = _MAX_PIECE_SECONDS * SAMPLE_RATE
+            pieces[-1].append(part)
+            room -= len(part)
+        return [np.concatenate(parts) for parts in pieces], len(audio) / SAMPLE_RATE
+
+    async def _transcribe(
+        self, pieces: list[Any], language: str | None
+    ) -> tuple[_Transcript, str]:
+        """Return the transcript and its language, which is detected if none is given."""
+        transcript = _Transcript()
+        abandoned = threading.Event()
+
+        def transcribe_at_once(model: Any) -> str:
+            detected = language or self._detect_language(model, pieces[0])
+            if abandoned.is_set():
+                return detected
+            transcript.start_piece()
+            for segment in self._segments(model, pieces[0], detected):
+                transcript.add(segment)
+                if abandoned.is_set():
+                    break
+            return detected
+
+        if len(pieces) == 1 and len(pieces[0]) <= _SINGLE_JOB_SECONDS * SAMPLE_RATE:
+            try:
+                # In several jobs, it would wait for a window of a long recording before each.
+                return transcript, await self._model.run(transcribe_at_once)
+            finally:
+                # Cancelling does not stop the thread: tell it that nobody needs the rest.
+                abandoned.set()
+
+        if language is None:
+            language = await self._model.run(
+                lambda model: self._detect_language(model, pieces[0])
+            )
+        for piece in pieces:
+            transcript.start_piece()
+            segments = await self._model.run(
+                lambda model, piece=piece: self._segments(model, piece, language)
+            )
+            # Segments are computed lazily: every step below is GPU work.
+            while (
+                segment := await self._model.run(
+                    lambda model, segments=segments: next(segments, None)
+                )
+            ) is not None:
+                transcript.add(segment)
+        return transcript, language
+
+    @staticmethod
+    def _detect_language(model: Any, speech: Any) -> str:
+        """Return the most likely supported language.
+
+        Whisper knows about 100 languages and often mistakes short utterances for one that is
+        not supported here, so the others are left out of the comparison.
+        """
+        _, _, probabilities = model.detect_language(speech)
+        supported = {locale.lower().split("-")[0] for locale in settings.supported_languages}
+        candidates = [(probability, code) for code, probability in probabilities if code in supported]
+        return max(candidates)[1]
+
+    def _segments(self, model: Any, speech: Any, language: str) -> Iterator[Any]:
+        """Start transcribing; the segments are computed while iterating."""
+        options: dict[str, Any] = {
+            "language": language,
+            "task": "transcribe",
+            "beam_size": self._beam_size,
+            "temperature": self._temperature,
+            "condition_on_previous_text": False,
+        }
+        # On unintelligible audio Whisper may repeat itself up to its length limit, which takes
+        # seconds. Nobody speaks this many tokens (twice the actual limit) in so short a time.
+        max_new_tokens = 60 + int(60 * len(speech) / SAMPLE_RATE)
+        if max_new_tokens < 400:
+            options["max_new_tokens"] = max_new_tokens
+        segments, _ = model.transcribe(speech, **options)
+        return iter(segments)

@@ -1,8 +1,8 @@
 """
-Unit and Integration tests for PiperTTSAdapter.
+Unit tests for PiperTTSAdapter and the real Piper voices (when present on disk).
 
-Tests successful synthesis, metadata, WAV header validity, missing model file handling,
-and empty text handling using mock engine injection and Python's standard wave module.
+Verifies WAV output and metadata, voice selection by script, cleaning of the text, sharing of
+loaded voices and error mapping.
 """
 
 from __future__ import annotations
@@ -10,169 +10,180 @@ from __future__ import annotations
 import asyncio
 import io
 import os
-import unittest
 import wave
+from types import SimpleNamespace
 
+import numpy as np
+import pytest
 from shared.config.settings import settings
+from voice.domain.ports.tts_port import TTSProviderError
 from voice.domain.value_objects.audio_format import AudioFormat
-from voice.infrastructure.adapters.local_tts_adapter import (
-    LocalTTSAdapter,
-    TTSProviderError,
+from voice.infrastructure.adapters import piper_tts_adapter
+from voice.infrastructure.adapters.local_tts_adapter import LocalTTSAdapter
+from voice.infrastructure.adapters.piper_tts_adapter import PiperTTSAdapter
+
+
+class FakePiperVoice:
+    """Stands in for piper.PiperVoice."""
+
+    def __init__(self, chunks: int = 2, error: Exception | None = None) -> None:
+        self.chunks = chunks
+        self.error = error
+        self.texts: list[str] = []
+        self.configs: list = []
+
+    def synthesize(self, text, syn_config=None):
+        self.texts.append(text)
+        self.configs.append(syn_config)
+        if self.error:
+            raise self.error
+        for _ in range(self.chunks):
+            yield SimpleNamespace(audio_int16_bytes=b"\x00\x01" * 1100, sample_rate=22050)
+
+
+def speak(adapter, text: str, language: str | None = None):
+    return asyncio.run(adapter.synthesize_detailed(text, "default", AudioFormat(), language))
+
+
+def read_wav(audio: bytes) -> tuple[int, np.ndarray]:
+    with wave.open(io.BytesIO(audio), "rb") as wav_file:
+        assert (wav_file.getnchannels(), wav_file.getsampwidth()) == (1, 2)
+        samples = np.frombuffer(wav_file.readframes(wav_file.getnframes()), dtype=np.int16)
+        return wav_file.getframerate(), samples
+
+
+def test_result_is_one_wav_with_the_sample_rate_of_the_voice():
+    voice = FakePiperVoice(chunks=3)
+    result = speak(PiperTTSAdapter(piper_engine=voice, length_scale=1.1, noise_scale=0.6), "Hi. You.")
+    rate, samples = read_wav(result.audio_bytes)
+    assert (rate, len(samples)) == (22050, 3300)
+    assert result.audio_format.sample_rate == 22050
+    assert result.duration_seconds == pytest.approx(0.15)
+    assert result.latency_ms > 0
+    assert (voice.configs[0].length_scale, voice.configs[0].noise_scale) == (1.1, 0.6)
+
+
+def test_markup_is_not_read_aloud():
+    voice = FakePiperVoice()
+    speak(PiperTTSAdapter(piper_engine=voice), "**Hello** 😊, see [our site](https://a.com/x?y=1)!")
+    assert voice.texts == ["Hello , see our site!"]
+
+
+def test_text_without_anything_to_pronounce_gives_a_short_pause():
+    voice = FakePiperVoice()
+    _, samples = read_wav(speak(PiperTTSAdapter(piper_engine=voice), "👍 ...").audio_bytes)
+    assert voice.texts == []
+    assert 0 < len(samples) < 22050 and not samples.any()
+
+
+@pytest.fixture
+def voices(monkeypatch, tmp_path):
+    """Configure two voices whose files exist, and record what gets loaded."""
+    monkeypatch.setattr(piper_tts_adapter, "_engines", {})
+    for language in ("en", "te"):
+        model = tmp_path / f"{language}.onnx"
+        model.touch()
+        monkeypatch.setenv(f"PIPER_{language.upper()}_MODEL_PATH", str(model))
+        monkeypatch.setenv(f"PIPER_{language.upper()}_CONFIG_PATH", str(tmp_path / f"{language}.json"))
+    loaded: dict[str, FakePiperVoice] = {}
+    calls: list[tuple[str, str]] = []
+
+    def load(model_path, config_path, use_cuda):
+        language = os.path.basename(model_path)[:2]
+        calls.append((language, os.path.basename(config_path)))
+        loaded[language] = FakePiperVoice()
+        return loaded[language]
+
+    monkeypatch.setattr("piper.PiperVoice.load", load)
+    return SimpleNamespace(loaded=loaded, calls=calls)
+
+
+@pytest.mark.parametrize(
+    ("text", "language", "voice"),
+    [
+        ("Hello there", "en-IN", "en"),
+        ("నమస్కారం", "te-IN", "te"),
+        ("Hello there", "te-IN", "en"),
+        ("నమస్కారం", "en-IN", "te"),
+        ("మీ order ఎక్కడ ఉంది?", "en-IN", "te"),
+        ("100", "te-IN", "te"),
+        ("100", "en-IN", "en"),
+    ],
 )
-from voice.infrastructure.adapters.piper_tts_adapter import (
-    PiperTTSAdapter,
-    create_pcm_wav_bytes,
-)
+def test_the_script_of_the_text_selects_the_voice(voices, text, language, voice):
+    speak(PiperTTSAdapter(), text, language)
+    assert voices.loaded[voice].texts == [text]
 
 
-class MockPiperEngine:
-    """Mock PiperVoice engine producing synthetic audio samples for unit tests."""
-
-    def __init__(self, sample_bytes: bytes = b"\x00\x01\x02\x03" * 250) -> None:
-        self.sample_bytes = sample_bytes
-
-    def synthesize_bytes(
-        self, text: str, voice_id: str, audio_format: AudioFormat
-    ) -> bytes:
-        return self.sample_bytes
+def test_voices_are_loaded_once_per_process_with_their_configuration(voices):
+    for _ in range(3):
+        asyncio.run(PiperTTSAdapter().warm_up())
+    assert sorted(voices.calls) == [("en", "en.json"), ("te", "te.json")]
 
 
-class TestPiperTTSAdapter(unittest.TestCase):
-    """Unit test suite for PiperTTSAdapter."""
+def test_failures_are_mapped(voices, monkeypatch):
+    def code_of(adapter: PiperTTSAdapter, text: str = "Hello", language: str = "en-IN") -> str:
+        with pytest.raises(TTSProviderError) as error:
+            speak(adapter, text, language)
+        return error.value.code
 
-    def test_synthesize_speech_produces_valid_wav_format(self) -> None:
-        """Verify that synthesize_speech returns a valid WAV readable by wave module."""
-        async def run() -> None:
-            mock_engine = MockPiperEngine()
-            adapter = PiperTTSAdapter(
-                model_path="/fake/path/model.onnx",
-                piper_engine=mock_engine,
-            )
+    assert code_of(PiperTTSAdapter(), "  ") == "INVALID_TEXT"
+    assert code_of(PiperTTSAdapter(model_path="/non_existent/voice.onnx")) == "MODEL_NOT_FOUND"
+    assert code_of(PiperTTSAdapter(piper_engine=FakePiperVoice(chunks=0))) == "SYNTHESIS_FAILED"
+    crash = FakePiperVoice(error=RuntimeError("onnxruntime"))
+    assert code_of(PiperTTSAdapter(piper_engine=crash)) == "SYNTHESIS_FAILED"
 
-            fmt = AudioFormat(sample_rate=22050)
-            audio_bytes = await adapter.synthesize_speech(
-                text="Hello, this is a test.",
-                voice_id="default",
-                audio_format=fmt,
-            )
+    def broken(*args, **options):
+        raise ValueError("not a model")
 
-            self.assertTrue(len(audio_bytes) > 44)
+    monkeypatch.setattr("piper.PiperVoice.load", broken)
+    assert code_of(PiperTTSAdapter()) == "MODEL_LOAD_FAILED"
 
-            # Validate WAV format using Python's standard wave module
-            with wave.open(io.BytesIO(audio_bytes), "rb") as wf:
-                self.assertGreater(wf.getnchannels(), 0)
-                self.assertGreater(wf.getsampwidth(), 0)
-                self.assertGreater(wf.getframerate(), 0)
-                self.assertGreater(wf.getnframes(), 0)
 
-        asyncio.run(run())
-
-    def test_synthesize_detailed_metadata_and_duration(self) -> None:
-        """Verify detailed synthesis result metadata."""
-        async def run() -> None:
-            mock_engine = MockPiperEngine()
-            adapter = PiperTTSAdapter(
-                length_scale=1.1,
-                noise_scale=0.6,
-                piper_engine=mock_engine,
-            )
-
-            fmt = AudioFormat(sample_rate=22050)
-            res = await adapter.synthesize_detailed(
-                text="Testing detailed Piper metadata",
-                voice_id="default",
-                audio_format=fmt,
-            )
-
-            self.assertEqual(res.audio_format.sample_rate, 22050)
-            self.assertGreater(res.duration_seconds, 0.0)
-            self.assertGreaterEqual(res.latency_ms, 0.0)
-
-            # Verify WAV structure
-            with wave.open(io.BytesIO(res.audio_bytes), "rb") as wf:
-                self.assertEqual(wf.getnchannels(), 1)
-                self.assertEqual(wf.getsampwidth(), 2)
-                self.assertEqual(wf.getframerate(), 22050)
-                self.assertGreater(wf.getnframes(), 0)
-
-        asyncio.run(run())
-
-    def test_create_pcm_wav_bytes_helper(self) -> None:
-        """Verify standalone create_pcm_wav_bytes helper function."""
-        pcm_frames = b"\x00\x00" * 500
-        wav_bytes = create_pcm_wav_bytes(pcm_frames, sample_rate=16000, channels=1, sample_width=2)
-
-        with wave.open(io.BytesIO(wav_bytes), "rb") as wf:
-            self.assertEqual(wf.getnchannels(), 1)
-            self.assertEqual(wf.getsampwidth(), 2)
-            self.assertEqual(wf.getframerate(), 16000)
-            self.assertEqual(wf.getnframes(), 500)
-
-    def test_missing_model_file_failure(self) -> None:
-        """Verify missing model file raises TTSProviderError with MODEL_NOT_FOUND code."""
-        async def run() -> None:
-            adapter = PiperTTSAdapter(model_path="/non_existent_path/piper_model.onnx")
-            fmt = AudioFormat()
-
-            with self.assertRaises(TTSProviderError) as ctx:
-                await adapter.synthesize_speech("Test text", "default", fmt)
-
-            self.assertEqual(ctx.exception.code, "MODEL_NOT_FOUND")
-
-        asyncio.run(run())
-
-    def test_empty_text_failure(self) -> None:
-        """Verify empty text input raises TTSProviderError with INVALID_TEXT code."""
-        async def run() -> None:
-            adapter = PiperTTSAdapter(piper_engine=MockPiperEngine())
-            fmt = AudioFormat()
-
-            with self.assertRaises(TTSProviderError) as ctx:
-                await adapter.synthesize_speech("", "default", fmt)
-
-            self.assertEqual(ctx.exception.code, "INVALID_TEXT")
-
-        asyncio.run(run())
-
-    def test_existing_local_tts_adapter_remains_functional(self) -> None:
-        """Verify existing LocalTTSAdapter (pyttsx3 fallback) produces valid WAV."""
-        async def run() -> None:
-            adapter = LocalTTSAdapter()
-            fmt = AudioFormat()
-            audio_bytes = await adapter.synthesize_speech("Fallback pyttsx3 test", "default", fmt)
-
-            self.assertTrue(len(audio_bytes) > 0)
-            with wave.open(io.BytesIO(audio_bytes), "rb") as wf:
-                self.assertGreater(wf.getnchannels(), 0)
-                self.assertGreater(wf.getsampwidth(), 0)
-                self.assertGreater(wf.getframerate(), 0)
-                self.assertGreater(wf.getnframes(), 0)
-
-        asyncio.run(run())
-
-    @unittest.skipUnless(
-        bool(settings.piper_model_path and os.path.exists(settings.piper_model_path)),
-        "Piper model file not configured on disk",
+def test_pyttsx3_fallback_adapter_remains_functional():
+    pytest.importorskip("pyttsx3")
+    audio = asyncio.run(
+        LocalTTSAdapter().synthesize_speech("Fallback pyttsx3 test", "default", AudioFormat())
     )
-    def test_live_piper_integration_if_model_configured(self) -> None:
-        """Integration test executing real Piper model if configured on disk."""
-        async def run() -> None:
-            adapter = PiperTTSAdapter(
-                model_path=settings.piper_model_path,
-                config_path=settings.piper_config_path,
-            )
-            fmt = AudioFormat(sample_rate=22050)
-            audio = await adapter.synthesize_speech("Hello, this is a direct Piper synthesis test.", "default", fmt)
-
-            self.assertTrue(len(audio) > 44)
-            with wave.open(io.BytesIO(audio), "rb") as wf:
-                self.assertGreater(wf.getnchannels(), 0)
-                self.assertGreater(wf.getsampwidth(), 0)
-                self.assertGreater(wf.getframerate(), 0)
-                self.assertGreater(wf.getnframes(), 0)
-
-        asyncio.run(run())
+    with wave.open(io.BytesIO(audio), "rb") as wav_file:
+        assert wav_file.getnframes() > 0
 
 
-if __name__ == "__main__":
-    unittest.main()
+HAS_VOICES = os.path.exists(settings.piper_en_model_path) and os.path.exists(
+    settings.piper_te_model_path
+)
+
+
+@pytest.mark.skipif(not HAS_VOICES, reason="Piper models are not on disk")
+@pytest.mark.parametrize(
+    ("text", "language"),
+    [
+        ("Hello, this is a direct Piper synthesis test.", "en-IN"),
+        ("నమస్కారం, మీకు ఎలా సహాయపడగలను?", "te-IN"),
+        ("మీ order number 4521, delivery రేపు ఉదయం 10 గంటలకు వస్తుంది.", "te-IN"),
+        ("Sorry, I can only say this in English.", "te-IN"),
+        ("మీ ధర ₹1,499.50 మాత్రమే! 🎉 [వెబ్‌సైట్](https://example.com/a?b=c) చూడండి.", "te-IN"),
+        ("**Total:** $20 — café naïve 你好", "en-IN"),
+    ],
+)
+def test_real_voices_speak_audibly(text, language):
+    result = speak(PiperTTSAdapter(), text, language)
+    rate, samples = read_wav(result.audio_bytes)
+    assert rate == result.audio_format.sample_rate
+    assert result.duration_seconds > 1
+    assert np.abs(samples).max() > 3000
+
+
+@pytest.mark.skipif(not HAS_VOICES, reason="Piper models are not on disk")
+def test_real_voice_can_be_used_by_several_callers_at_once():
+    texts = [f"Sentence number {number} is spoken now." for number in range(4)]
+
+    async def run() -> list[bytes]:
+        adapter = PiperTTSAdapter()
+        return await asyncio.gather(
+            *(adapter.synthesize_speech(text, "default", AudioFormat()) for text in texts)
+        )
+
+    for audio in asyncio.run(run()):
+        _, samples = read_wav(audio)
+        assert len(samples) > 22050 and np.abs(samples).max() > 3000

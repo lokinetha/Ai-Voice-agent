@@ -1,0 +1,92 @@
+# VoiceForge on one machine. Start with:  docker compose up -d --build
+# NVIDIA GPU:  docker compose -f compose.yaml -f compose.gpu.yaml up -d --build
+name: voiceforge
+
+x-defaults: &defaults
+  restart: unless-stopped
+  security_opt: ["no-new-privileges:true"]
+  logging:
+    driver: json-file
+    options:
+      max-size: 10m
+      max-file: "3"
+
+services:
+  app:
+    <<: *defaults
+    image: voiceforge-app:cpu
+    build:
+      context: .
+      args:
+        VARIANT: cpu
+    env_file: .env
+    environment:
+      # Fixed for the container: these win over the values in .env, which describe the host.
+      DATABASE_URL: postgresql+asyncpg://voiceforge:${POSTGRES_PASSWORD:?is missing in .env, run scripts/setup}@postgres:5432/voiceforge
+      QDRANT_URL: http://qdrant:6333
+      STORAGE_DIR: /data/storage
+      WHISPER_DEVICE: cpu
+      WHISPER_COMPUTE_TYPE: int8
+      PIPER_DEVICE: cpu
+      JWT_SECRET: ${JWT_SECRET:?is missing in .env, run scripts/setup}
+      GEMINI_API_KEY: ${GEMINI_API_KEY:?is missing in .env, get one at https://aistudio.google.com/apikey}
+    ports:
+      # Loopback only: the internet reaches the app through an HTTPS reverse proxy (see README).
+      - "127.0.0.1:${APP_PORT:-8000}:8000"
+    volumes:
+      - ./models:/app/models:ro
+      - app-data:/data
+    depends_on:
+      postgres:
+        condition: service_healthy
+      qdrant:
+        condition: service_healthy
+    cap_drop: [ALL]
+    init: true
+    stop_grace_period: 30s
+    mem_limit: ${APP_MEMORY:-5g}
+
+  postgres:
+    <<: *defaults
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: voiceforge
+      POSTGRES_DB: voiceforge
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?is missing in .env, run scripts/setup}
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      # Over TCP: the socket also answers during first-time initialisation, before the server is ready.
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "voiceforge", "-d", "voiceforge"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 60s
+      start_interval: 2s
+    mem_limit: 512m
+
+  qdrant:
+    <<: *defaults
+    image: qdrant/qdrant:v1.15.4
+    environment:
+      QDRANT__TELEMETRY_DISABLED: "true"
+    volumes:
+      - qdrant-data:/qdrant/storage
+    healthcheck:
+      # The image has no curl or wget; bash can speak just enough HTTP.
+      test:
+        - CMD
+        - bash
+        - -c
+        - exec 3<>/dev/tcp/127.0.0.1/6333 && printf 'GET /readyz HTTP/1.0\r\n\r\n' >&3 && grep -q '200 OK' <&3
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 60s
+      start_interval: 2s
+    mem_limit: 1g
+
+volumes:
+  app-data:
+  postgres-data:
+  qdrant-data:

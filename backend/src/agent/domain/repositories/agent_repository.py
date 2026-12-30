@@ -21,9 +21,10 @@ class AgentRepository(Repository[Agent, AgentId]):
     async def get_by_workspace_and_name(
         self, workspace_id: WorkspaceId, name: str
     ) -> Agent | None:
-        """Find Agent by workspace ID and name string.
+        """Find the non-archived Agent with this name in a workspace.
 
         Used to enforce aggregate invariant: Agent name must be unique within a Workspace.
+        Archiving is the only way to remove an Agent, so it also frees the name.
 
         Args:
             workspace_id: WorkspaceId value object.

@@ -11,7 +11,7 @@ class CreatePromptRequest(BaseModel):
     """HTTP Request schema for creating a Prompt."""
 
     workspace_id: str = Field(..., description="Owning Workspace ID")
-    name: str = Field(..., description="Prompt title")
+    name: str = Field(..., max_length=255, description="Prompt title")
     description: str = Field(default="", description="Prompt description")
 
 
@@ -20,21 +20,26 @@ class CompilePromptRequest(BaseModel):
 
     playbook_id: str = Field(..., description="ID of source published Playbook")
     playbook_version: int | None = Field(
-        default=None, description="Optional version number (defaults to latest published)"
+        default=None,
+        ge=1,
+        le=2**31 - 1,
+        description="Optional version number (defaults to latest published)",
     )
 
 
 class UpdatePromptRequest(BaseModel):
     """HTTP Request schema for updating Prompt metadata."""
 
-    name: str = Field(..., description="Prompt title")
+    name: str = Field(..., max_length=255, description="Prompt title")
     description: str = Field(default="", description="Prompt description")
 
 
 class PublishPromptRequest(BaseModel):
     """HTTP Request schema for publishing a Prompt."""
 
-    label: str = Field(default="", description="Human-readable version label (e.g., 'v1.0')")
+    label: str = Field(
+        default="", max_length=255, description="Human-readable version label (e.g., 'v1.0')"
+    )
     changelog: str = Field(default="", description="Release changelog notes")
 
 
@@ -47,5 +52,5 @@ class ArchivePromptRequest(BaseModel):
 class CreatePromptVersionRequest(BaseModel):
     """HTTP Request schema for creating an explicit Prompt version snapshot."""
 
-    label: str = Field(default="", description="Version label")
+    label: str = Field(default="", max_length=255, description="Version label")
     changelog: str = Field(default="", description="Changelog notes")

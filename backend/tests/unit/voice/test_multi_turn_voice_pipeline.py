@@ -20,7 +20,9 @@ Verifies:
 from __future__ import annotations
 
 import asyncio
+import io
 import unittest
+import wave
 from typing import Any
 from unittest.mock import patch
 
@@ -113,6 +115,7 @@ class FailingSTTAdapter(STTPort):
         chunk: Any,
         audio_format: Any,
         language: str | None = None,
+        max_seconds: float | None = None,
     ) -> Any:
         raise STTProviderError("Corrupted audio payload", code="STT_FAILURE")
 
@@ -152,13 +155,15 @@ class TestMultiTurnVoicePipeline(unittest.TestCase):
         async def run() -> None:
             fmt = AudioFormat()
             audio_bytes = await adapter.synthesize_speech("Hello test", "default", fmt, "en-IN")
-            self.assertTrue(audio_bytes.startswith(b"[TTS:"))
+            with wave.open(io.BytesIO(audio_bytes), "rb") as wav_file:
+                self.assertIn(b"[TTS:default:en-IN:", wav_file.readframes(1000))
 
         asyncio.run(run())
 
     def test_voice_container_resolves_piper_tts_adapter_when_configured(self) -> None:
         """Verify VoiceContainer resolves PiperTTSAdapter when TTS_PROVIDER=piper."""
-        with patch.dict("os.environ", {"TTS_PROVIDER": "piper"}):
+        env = {"TTS_PROVIDER": "piper", "STT_PROVIDER": "fake", "LLM_PROVIDER": "fake"}
+        with patch.dict("os.environ", env):
             container = VoiceContainer()
             self.assertIsInstance(container.tts_port, PiperTTSAdapter)
             self.assertNotIsInstance(container.tts_port, FakeTTSAdapter)

@@ -58,7 +58,7 @@ class ChangePlanHandler(CommandHandler[ChangePlanCommand, OrganizationDTO]):
             PlanTier.ENTERPRISE: Plan.enterprise(),
         }[tier_enum]
 
-        org = await self._org_repo.get_by_tenant(TenantId(command.tenant_id))
+        org = await self._org_repo.get_by_tenant(TenantId(command.tenant_id), for_update=True)
         if org is None:
             return Result.fail(Error("NOT_FOUND", f"Organization for tenant {command.tenant_id} not found"))
 

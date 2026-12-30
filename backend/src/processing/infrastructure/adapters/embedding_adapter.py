@@ -1,48 +1,40 @@
 """
-EmbeddingAdapter implementing EmbeddingPort.
-
-Provider-independent deterministic vector embedding generator adapter.
+EmbeddingAdapter implementing EmbeddingPort without a model.
 """
 
 from __future__ import annotations
 
 import hashlib
+import math
 
 from processing.domain.ports.embedding_port import EmbeddingPort
 from processing.domain.value_objects.embedding_strategy import EmbeddingStrategy
 
+_PUNCTUATION = ".,!?;:\"'()[]।॥…"
+
 
 class EmbeddingAdapter(EmbeddingPort):
-    """Deterministic vector embedding adapter producing normalized float arrays."""
+    """Deterministic double for tests and offline development (EMBEDDING_PROVIDER=fake).
+
+    Hashes words into vector positions, so texts are similar when they share words. It knows
+    nothing about meaning; deployments use GeminiEmbeddingAdapter.
+    """
 
     async def generate_embeddings(
         self, texts: list[str], strategy: EmbeddingStrategy
     ) -> list[list[float]]:
-        """Generate normalized float vector embeddings for input text strings.
+        """Embed passages by the words they contain."""
+        return [_hash_words(text, strategy.dimension) for text in texts]
 
-        Uses deterministic SHA256 pseudo-random projection to construct vector arrays of
-        the requested dimension without calling vendor APIs.
+    async def embed_query(self, text: str, strategy: EmbeddingStrategy) -> list[float]:
+        """Embed a query the same way as a passage."""
+        return _hash_words(text, strategy.dimension)
 
-        Args:
-            texts: List of text chunk strings.
-            strategy: EmbeddingStrategy parameters.
 
-        Returns:
-            List of float vector arrays.
-        """
-        results: list[list[float]] = []
-
-        for text in texts:
-            dim = strategy.dimension
-            vector: list[float] = []
-            seed_bytes = hashlib.sha256(text.encode("utf-8")).digest()
-
-            for i in range(dim):
-                byte_val = seed_bytes[i % len(seed_bytes)]
-                # Project byte value to normalized range [-1.0, 1.0]
-                val = ((byte_val + i) % 256) / 128.0 - 1.0
-                vector.append(round(val, 6))
-
-            results.append(vector)
-
-        return results
+def _hash_words(text: str, dimension: int) -> list[float]:
+    vector = [0.0] * dimension
+    for word in text.lower().split():
+        digest = hashlib.sha256(word.strip(_PUNCTUATION).encode()).digest()
+        vector[int.from_bytes(digest[:8]) % dimension] += 1.0
+    norm = math.hypot(*vector)
+    return [value / norm for value in vector] if norm else vector

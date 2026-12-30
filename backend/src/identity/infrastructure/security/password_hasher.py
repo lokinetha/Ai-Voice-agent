@@ -16,9 +16,14 @@ from identity.domain.value_objects.password_hash import PasswordHash
 
 
 class PBKDF2PasswordHasher(PasswordHasherPort):
-    """Production-grade PasswordHasher using PBKDF2-HMAC-SHA256."""
+    """PasswordHasher using PBKDF2-HMAC-SHA256.
 
-    ITERATIONS: int = 100_000
+    Hashing is deliberately slow (hundreds of milliseconds): call it off the event loop.
+    """
+
+    # OWASP minimum for PBKDF2-HMAC-SHA256. Each hash stores its own count, so raising
+    # this does not invalidate existing passwords.
+    ITERATIONS: int = 600_000
     ALGORITHM: str = "pbkdf2_sha256"
 
     def hash(self, plain_password: str) -> str:
@@ -64,5 +69,11 @@ class PBKDF2PasswordHasher(PasswordHasherPort):
                 "sha256", plain_password.encode("utf-8"), salt, iterations
             )
             return hmac.compare_digest(derived_key, expected_hash)
-        except Exception:
+        except ValueError:
             return False
+
+    def decoy(self) -> PasswordHash:
+        """A hash no password matches that takes as long to verify as a new one."""
+        filler = base64.b64encode(bytes(16)).decode("ascii")
+        digest = base64.b64encode(bytes(32)).decode("ascii")
+        return PasswordHash.create(f"{self.ALGORITHM}${self.ITERATIONS}${filler}${digest}")

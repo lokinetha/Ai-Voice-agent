@@ -49,7 +49,7 @@ class CreateWorkspaceHandler(CommandHandler[CreateWorkspaceCommand, WorkspaceDTO
         if not command.workspace_name or not command.workspace_name.strip():
             return Result.fail(Error("VALIDATION_ERROR", "Workspace name cannot be empty"))
 
-        org = await self._org_repo.get_by_tenant(TenantId(command.tenant_id))
+        org = await self._org_repo.get_by_tenant(TenantId(command.tenant_id), for_update=True)
         if org is None:
             return Result.fail(Error("NOT_FOUND", f"Organization for tenant {command.tenant_id} not found"))
 

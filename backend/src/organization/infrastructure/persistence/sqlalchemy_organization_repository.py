@@ -52,9 +52,14 @@ class SqlAlchemyOrganizationRepository(OrganizationRepository):
             return None
         return self._to_aggregate(model)
 
-    async def get_by_tenant(self, tenant_id: TenantId) -> Organization | None:
-        """Retrieve Organization aggregate by TenantId."""
+    async def get_by_tenant(
+        self, tenant_id: TenantId, *, for_update: bool = False
+    ) -> Organization | None:
+        """Retrieve Organization aggregate by TenantId, optionally locking it."""
         stmt = select(OrganizationModel).where(OrganizationModel.tenant_id == str(tenant_id.value))
+        if for_update:
+            # Refresh what this session already loaded: it may predate the lock.
+            stmt = stmt.with_for_update().execution_options(populate_existing=True)
         result = await self._session.execute(stmt)
         model = result.scalar_one_or_none()
         if model is None:

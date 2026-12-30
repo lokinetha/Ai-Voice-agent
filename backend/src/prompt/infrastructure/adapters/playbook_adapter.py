@@ -18,6 +18,7 @@ from prompt.domain.ports.playbook_port import (
     PlaybookQueryPort,
     PlaybookRuleData,
     PlaybookStageData,
+    PlaybookTransitionData,
 )
 
 
@@ -30,28 +31,19 @@ class PlaybookRepositoryAdapter(PlaybookQueryPort):
     async def get_published_playbook(
         self, playbook_id: str, version_number: int | None = None
     ) -> PlaybookDataDTO | None:
-        """Fetch published Playbook and convert into read-only PlaybookDataDTO.
-
-        Args:
-            playbook_id: Playbook ID string.
-            version_number: Optional version number.
-
-        Returns:
-            PlaybookDataDTO if found and published, else None.
-        """
+        """Fetch a published Playbook version and convert into read-only PlaybookDataDTO."""
         pb_id = PlaybookId(playbook_id)
 
-        if version_number is not None:
+        pb = await self._playbook_repo.find_latest_published(pb_id)
+        if pb is not None and version_number not in (None, pb.version_info.version_number):
             pb = await self._playbook_repo.find_published_version(pb_id, version_number)
-        else:
-            pb = await self._playbook_repo.get_by_id(pb_id)
-
-        if pb is None or not pb.status.is_published:
+        if pb is None:
             return None
 
         persona_name = pb.persona.name if pb.persona else ""
         persona_role = pb.persona.role if pb.persona else ""
         persona_desc = pb.persona.description if pb.persona else ""
+        persona_industry = pb.persona.industry if pb.persona else ""
 
         goals_data = tuple(
             PlaybookGoalData(
@@ -79,6 +71,16 @@ class PlaybookRepositoryAdapter(PlaybookQueryPort):
                 ),
             )
             for s in pb.stages
+        )
+
+        stage_names = {s.id: s.name for s in pb.stages}
+        transitions_data = tuple(
+            PlaybookTransitionData(
+                from_stage=stage_names[t.from_stage_id],
+                to_stage=stage_names[t.to_stage_id],
+                condition=t.condition,
+            )
+            for t in pb.transitions
         )
 
         rules_data = tuple(
@@ -120,11 +122,13 @@ class PlaybookRepositoryAdapter(PlaybookQueryPort):
             persona_name=persona_name,
             persona_role=persona_role,
             persona_description=persona_desc,
+            persona_industry=persona_industry,
             tone=pb.communication_style.tone.value,
             formality=pb.communication_style.formality.value,
             pacing=pb.communication_style.pacing.value,
             goals=goals_data,
             stages=stages_data,
+            transitions=transitions_data,
             rules=rules_data,
             objections=objections_data,
             examples=examples_data,

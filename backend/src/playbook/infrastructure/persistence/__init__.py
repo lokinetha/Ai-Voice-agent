@@ -9,8 +9,10 @@ from playbook.infrastructure.persistence.models import (
     PlaybookModel,
     PlaybookObjectionModel,
     PlaybookRuleModel,
+    PlaybookStageGoalModel,
     PlaybookStageModel,
     PlaybookTransitionModel,
+    PlaybookVersionModel,
 )
 from playbook.infrastructure.persistence.sqlalchemy_playbook_repository import (
     SqlAlchemyPlaybookRepository,
@@ -23,7 +25,9 @@ __all__ = [
     "PlaybookModel",
     "PlaybookObjectionModel",
     "PlaybookRuleModel",
+    "PlaybookStageGoalModel",
     "PlaybookStageModel",
     "PlaybookTransitionModel",
+    "PlaybookVersionModel",
     "SqlAlchemyPlaybookRepository",
 ]
